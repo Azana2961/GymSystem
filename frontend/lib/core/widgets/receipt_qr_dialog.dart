@@ -139,6 +139,7 @@ class _ReceiptQrDialogState extends State<ReceiptQrDialog> {
     });
 
     final messenger = ScaffoldMessenger.maybeOf(context);
+    final errMsg = ApiService.instance.lastWhatsAppError ?? 'Could not send WhatsApp pass image. Please check connection.';
     messenger?.clearSnackBars();
     messenger?.showSnackBar(
       SnackBar(
@@ -147,15 +148,15 @@ class _ReceiptQrDialogState extends State<ReceiptQrDialog> {
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(10),
           side: BorderSide(
-            color: sentOk ? const Color(0xFF25D366) : AppColors.warning,
+            color: sentOk ? const Color(0xFF25D366) : AppColors.error,
             width: 1.2,
           ),
         ),
         content: Row(
           children: [
             Icon(
-              sentOk ? Icons.image_rounded : Icons.warning_amber_rounded,
-              color: sentOk ? const Color(0xFF25D366) : AppColors.warning,
+              sentOk ? Icons.image_rounded : Icons.error_outline_rounded,
+              color: sentOk ? const Color(0xFF25D366) : AppColors.error,
               size: 20,
             ),
             const SizedBox(width: 12),
@@ -163,16 +164,16 @@ class _ReceiptQrDialogState extends State<ReceiptQrDialog> {
               child: Text(
                 sentOk
                     ? '⚡ Full Digital Pass Card Image sent to $phone via WhatsApp!'
-                    : 'Could not reach backend server to send WhatsApp pass image.',
+                    : errMsg,
                 style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
               ),
             ),
           ],
         ),
-        duration: const Duration(seconds: 3),
+        duration: const Duration(seconds: 4),
       ),
     );
-    Future.delayed(const Duration(seconds: 3), () => messenger?.hideCurrentSnackBar());
+    Future.delayed(const Duration(seconds: 4), () => messenger?.hideCurrentSnackBar());
   }
 
   void _copyPassText(BuildContext context) {

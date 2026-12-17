@@ -34,7 +34,8 @@ class ScanResultInfo {
   bool get isVisitor => status == 'visitor';
   bool get isDue => status == 'due';
   bool get isExpired => status == 'expired';
-  bool get requiresPhoto => isVisitor || isDue || isExpired;
+  bool get isAlreadyCheckedIn => status == 'already_checked_in';
+  bool get requiresPhoto => (isVisitor || isDue || isExpired) && !isAlreadyCheckedIn;
 }
 
 class KioskSyncService extends ChangeNotifier {
@@ -42,6 +43,52 @@ class KioskSyncService extends ChangeNotifier {
   KioskSyncService._internal();
 
   final OfflineStorageService _storage = OfflineStorageService.instance;
+
+  final Set<String> _checkedInTokensToday = {};
+  String _checkedInDateKey = '';
+
+  String _todayDateKey() {
+    final now = DateTime.now();
+    return '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+  }
+
+  void _ensureTodayFresh() {
+    final today = _todayDateKey();
+    if (_checkedInDateKey != today) {
+      _checkedInDateKey = today;
+      _checkedInTokensToday.clear();
+    }
+  }
+
+  bool isCheckedInToday(String token) {
+    _ensureTodayFresh();
+    final t = token.trim();
+    if (t.isEmpty) return false;
+    if (_checkedInTokensToday.contains(t) || _checkedInTokensToday.contains(t.toUpperCase())) {
+      return true;
+    }
+    final cached = _storage.findMember(t);
+    if (cached != null) {
+      final id = cached.id.trim();
+      final qr = cached.qrToken.trim();
+      if ((id.isNotEmpty && (_checkedInTokensToday.contains(id) || _checkedInTokensToday.contains(id.toUpperCase()))) ||
+          (qr.isNotEmpty && (_checkedInTokensToday.contains(qr) || _checkedInTokensToday.contains(qr.toUpperCase())))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void markCheckedInToday(String token, {String? memberId}) {
+    _ensureTodayFresh();
+    for (final raw in [token, memberId]) {
+      final t = (raw ?? '').trim();
+      if (t.isNotEmpty) {
+        _checkedInTokensToday.add(t);
+        _checkedInTokensToday.add(t.toUpperCase());
+      }
+    }
+  }
 
   bool _isOnline = false;
   bool get isOnline => _isOnline;
@@ -222,6 +269,13 @@ class KioskSyncService extends ChangeNotifier {
               .map((m) => MemberItem.fromJson(m as Map<String, dynamic>))
               .toList();
           await _storage.saveMembersBatch(list);
+          if (json['checked_in_today'] is List) {
+            _checkedInDateKey = _todayDateKey();
+            _checkedInTokensToday.clear();
+            for (final t in json['checked_in_today']) {
+              markCheckedInToday(t.toString());
+            }
+          }
           _isOnline = true;
           _isSyncing = false;
           notifyListeners();
@@ -266,9 +320,10 @@ class KioskSyncService extends ChangeNotifier {
     return _storage.findMember(qrToken.trim());
   }
 
-  /// Preview member status ('visitor', 'expired', 'due', 'paid') before photo capture
+  /// Preview member status ('visitor', 'expired', 'due', 'paid', 'already_checked_in') before photo capture
   String previewMemberStatus(String qrToken) {
     final clean = qrToken.trim();
+    if (isCheckedInToday(clean)) return 'already_checked_in';
     if (clean.toUpperCase().startsWith('VIS-')) return 'visitor';
     final member = _storage.findMember(clean);
     if (member != null) {
@@ -283,7 +338,7 @@ class KioskSyncService extends ChangeNotifier {
   /// Check if a QR token requires a "Stay Still" verification photo ('visitor', 'due', or 'expired')
   bool requiresVerificationPhoto(String qrToken) {
     final status = previewMemberStatus(qrToken);
-    return status == 'visitor' || status == 'due' || status == 'expired';
+    return (status == 'visitor' || status == 'due' || status == 'expired') && status != 'already_checked_in';
   }
 
   /// Process an attendance scan (Online with immediate PC sync, or Offline with local verification & queuing)
@@ -292,6 +347,20 @@ class KioskSyncService extends ChangeNotifier {
     final timestamp = DateTime.now().toIso8601String();
     final visitorPhotoBase64 =
         visitorPhotoBytes != null ? base64Encode(visitorPhotoBytes) : null;
+
+    final cached = _storage.findMember(cleanToken);
+    if (isCheckedInToday(cleanToken)) {
+      return ScanResultInfo(
+        isOnline: _isOnline,
+        isRecognized: true,
+        status: 'already_checked_in',
+        memberName: cached?.name ?? 'Member',
+        plan: cached?.plan ?? 'Active Pass',
+        expiryDate: cached?.expiryDate ?? '',
+        qrToken: cleanToken,
+        dueAmount: cached?.dueAmount ?? 0.0,
+      );
+    }
 
     // 1. Try Online Scan
     if (_isOnline) {
@@ -313,13 +382,20 @@ class KioskSyncService extends ChangeNotifier {
           final json = jsonDecode(res.body) as Map<String, dynamic>;
           final memberData = json['member'] as Map<String, dynamic>?;
           final dueAmt = (memberData?['due_amount'] as num?)?.toDouble() ?? 0.0;
-          final resolvedStatus = json['status']?.toString() ?? (dueAmt > 0 ? 'due' : 'paid');
+          final isAlreadyChecked = json['already_checked_in'] == true || json['status'] == 'already_checked_in';
+          final resolvedStatus = isAlreadyChecked
+              ? 'already_checked_in'
+              : (json['status']?.toString() ?? (dueAmt > 0 ? 'due' : 'paid'));
+
+          markCheckedInToday(cleanToken, memberId: memberData?['id']?.toString());
+
           if (memberData != null) {
+            final realMemberStatus = memberData['status']?.toString() ?? (isAlreadyChecked ? (cached?.status ?? 'paid') : resolvedStatus);
             await _storage.saveMember(MemberItem(
               id: memberData['id']?.toString() ?? cleanToken,
               qrToken: cleanToken,
               name: memberData['name']?.toString() ?? 'Member',
-              status: resolvedStatus,
+              status: realMemberStatus == 'already_checked_in' ? (cached?.status ?? 'paid') : realMemberStatus,
               expiryDate: memberData['expiry_date']?.toString() ?? '',
               plan: memberData['plan']?.toString(),
               dueAmount: dueAmt,
@@ -371,6 +447,8 @@ class KioskSyncService extends ChangeNotifier {
       if (!isVis && member.isExpired) {
         status = 'expired';
       }
+
+      markCheckedInToday(cleanToken);
 
       await _storage.addPendingScan(AttendanceRecord(
         qrToken: cleanToken,

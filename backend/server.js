@@ -7,7 +7,26 @@ const os = require('os');
 const { WebSocketServer } = require('ws');
 const QRCode = require('qrcode');
 
-const db = require('./db');
+// Data folder + error log must load first so any startup failure is recorded to
+// %APPDATA%\LaFitnessGym\server_error.log (the server runs hidden, with no console window)
+const { DATA_DIR, appendLog } = require('./dataPaths');
+process.on('uncaughtException', (err) => {
+  appendLog(`UNCAUGHT EXCEPTION: ${err && err.stack ? err.stack : err}`);
+  console.error('[FATAL] Uncaught exception:', err);
+});
+process.on('unhandledRejection', (reason) => {
+  appendLog(`UNHANDLED REJECTION: ${reason && reason.stack ? reason.stack : reason}`);
+  console.error('[WARN] Unhandled promise rejection:', reason);
+});
+
+let db;
+try {
+  db = require('./db');
+} catch (err) {
+  appendLog(`DATABASE FAILED TO OPEN in ${DATA_DIR}: ${err && err.stack ? err.stack : err}`);
+  throw err;
+}
+appendLog(`Server starting. Data folder: ${DATA_DIR}`);
 const seed = require('./seed');
 const { generateQrToken, generateAndSaveQr, QR_DIR } = require('./qrService');
 const whatsappService = require('./whatsappService');
@@ -133,15 +152,49 @@ app.get('/api/attendance/stream', (req, res) => {
 // ── Helper to retrieve all Local IPv4 Network Addresses ───────────────────
 function getLocalIpAddresses() {
   const interfaces = os.networkInterfaces();
-  const addresses = [];
+  const preferred = [];
+  const standard = [];
+  const fallback = [];
+
   for (const name of Object.keys(interfaces)) {
-    for (const net of interfaces[name]) {
-      if (net.family === 'IPv4' && !net.internal) {
-        addresses.push(net.address);
+    const lowerName = name.toLowerCase();
+    const isVirtual =
+      lowerName.includes('vethernet') ||
+      lowerName.includes('wsl') ||
+      lowerName.includes('vmware') ||
+      lowerName.includes('virtualbox') ||
+      lowerName.includes('vbox') ||
+      lowerName.includes('docker') ||
+      lowerName.includes('hyper-v') ||
+      lowerName.includes('loopback') ||
+      lowerName.includes('pseudo');
+
+    const isPreferred =
+      !isVirtual &&
+      (lowerName.includes('wi-fi') ||
+        lowerName.includes('wifi') ||
+        lowerName.includes('wlan') ||
+        lowerName.includes('wireless') ||
+        lowerName.includes('local area connection*') ||
+        lowerName.includes('hotspot') ||
+        lowerName.includes('ethernet'));
+
+    for (const net of interfaces[name] || []) {
+      const isIPv4 = net.family === 'IPv4' || net.family === 4;
+      if (!isIPv4 || net.internal || !net.address) continue;
+      if (net.address.startsWith('127.') || net.address.startsWith('169.254.')) continue;
+
+      if (isPreferred) {
+        preferred.push(net.address);
+      } else if (!isVirtual) {
+        standard.push(net.address);
+      } else {
+        fallback.push(net.address);
       }
     }
   }
-  return addresses;
+
+  return [...preferred, ...standard, ...fallback];
 }
 
 // ── Health & Reachability Probes ──────────────────────────────────────────
@@ -349,6 +402,7 @@ app.get('/api/members/sync', (req, res) => {
       success: true,
       timestamp: new Date().toISOString(),
       count: members.length,
+      checked_in_today: db.getCheckedInTokensForDate(),
       members,
     });
   } catch (err) {
@@ -386,15 +440,22 @@ app.post('/api/attendance/scan', (req, res) => {
     let status = isVisitorMember ? 'visitor' : (dueAmt > 0 ? 'due' : member.status);
     const now = new Date();
     let isExpired = false;
+    let isDeactivated = member.status === 'deactivated';
     if (member.expiry_date) {
       const expParts = String(member.expiry_date).split('T')[0].split('-').map(Number);
       if (expParts.length === 3) {
         const endOfExpiryDay = new Date(expParts[0], expParts[1] - 1, expParts[2], 23, 59, 59, 999);
         isExpired = endOfExpiryDay < now;
+        const daysExpired = Math.floor((now.getTime() - endOfExpiryDay.getTime()) / 86400000);
+        if (daysExpired >= 60) {
+          isDeactivated = true;
+        }
       }
     }
     if (!isVisitorMember) {
-      if (isExpired) {
+      if (isDeactivated) {
+        status = 'deactivated';
+      } else if (isExpired) {
         status = 'expired';
       } else if (status !== 'due') {
         const expiry = new Date(member.expiry_date);
@@ -403,6 +464,33 @@ app.post('/api/attendance/scan', (req, res) => {
           status = 'due';
         }
       }
+    }
+
+    // Enforce 1 attendance check-in per person per day
+    const scanDateStr = db.parseRecordLocalDateStr(timestamp) || db.toLocalDateStr(new Date());
+    const existingToday = db.getTodayScanForMember(member.id, member.qr_token, scanDateStr);
+    if (existingToday) {
+      console.log(`[ATTENDANCE] Duplicate scan blocked for ${member.name} (already checked in today at ${existingToday.scanned_at})`);
+      return res.json({
+        success: true,
+        already_checked_in: true,
+        message: `${member.name} has already checked in today!`,
+        status: 'already_checked_in',
+        member_status: status,
+        is_visitor: isVisitorMember,
+        due_amount: dueAmt,
+        first_scan_at: existingToday.scanned_at,
+        visitor_photo: existingToday.visitor_photo || null,
+        member: {
+          id: member.id,
+          name: member.name,
+          status: status,
+          expiry_date: member.expiry_date,
+          plan: member.plan,
+          due_amount: dueAmt,
+        },
+        attendance: existingToday,
+      });
     }
 
     // Save camera snapshot if provided (Visitor, Due, or Expired check-in)
@@ -481,12 +569,27 @@ app.post('/api/attendance/batch', (req, res) => {
       return res.status(400).json({ success: false, message: 'scans array is required' });
     }
 
-    // Save any offline visitor camera snapshots to files on disk
+    // Deduplicate against already-checked-in members BEFORE saving any offline photos to disk
+    const seenInBatch = new Set();
+    const dedupedScans = [];
     for (const scan of scans) {
+      const token = String(scan.qr_token || scan.member_id || '').trim();
+      if (!token) continue;
+      const member = db.getMemberByToken(token);
+      const resolvedId = member ? member.id : (scan.member_id || token);
+      const resolvedQr = member ? member.qr_token : token;
+      const scanTs = scan.scanned_at || new Date().toISOString();
+      const scanDateStr = db.parseRecordLocalDateStr(scanTs) || db.toLocalDateStr(new Date());
+      const batchKey = `${resolvedId}::${scanDateStr}`;
+
+      if (seenInBatch.has(batchKey)) continue;
+      if (db.getTodayScanForMember(resolvedId, resolvedQr, scanDateStr)) continue;
+      seenInBatch.add(batchKey);
+
       if (scan.visitor_photo && (scan.visitor_photo.length > 200 || scan.visitor_photo.startsWith('data:image'))) {
         try {
           const cleanB64 = String(scan.visitor_photo).replace(/^data:image\/\w+;base64,/, '');
-          const fileName = `VISITOR-${scan.member_id || scan.qr_token || 'OFFLINE'}-${Date.now()}-${Math.floor(Math.random() * 1000)}.jpg`;
+          const fileName = `VISITOR-${resolvedId || 'OFFLINE'}-${Date.now()}-${Math.floor(Math.random() * 1000)}.jpg`;
           const filePath = path.join(QR_DIR, fileName);
           fs.writeFileSync(filePath, Buffer.from(cleanB64, 'base64'));
           scan.visitor_photo = `/qrcodes/${fileName}`;
@@ -494,9 +597,10 @@ app.post('/api/attendance/batch', (req, res) => {
           console.warn('[BATCH SYNC] Could not save offline visitor photo snapshot:', photoErr.message);
         }
       }
+      dedupedScans.push(scan);
     }
 
-    const saved = db.insertAttendanceBatch(scans);
+    const saved = dedupedScans.length > 0 ? db.insertAttendanceBatch(dedupedScans) : [];
     console.log(`[BATCH SYNC] Successfully processed ${saved.length} offline check-ins from tablet`);
 
     // Broadcast latest batch to dashboard
@@ -597,6 +701,20 @@ app.post('/api/members/register', async (req, res) => {
 
     db.insertMember(newMember);
 
+    if (paidAmt > 0) {
+      try {
+        db.insertPayment({
+          member_id: newMember.id,
+          member_name: newMember.name,
+          amount: paidAmt,
+          payment_type: 'Registration',
+          payment_method: req.body.payment_method || 'Cash',
+          notes: `Registration fee for ${newMember.plan}`,
+          payment_date: new Date().toISOString().split('T')[0],
+        });
+      } catch (_) {}
+    }
+
     console.log(`[REGISTRATION] New member: ${newMember.name} (QR: ${qrToken}, Status: ${resolvedStatus}, Udhaar: ${dueAmt})`);
 
     // Broadcast new member to any connected laptop or tablet
@@ -696,6 +814,22 @@ app.put('/api/members/:id', (req, res) => {
     db.updateMember(updated);
     broadcast('member:updated', updated);
 
+    const collectedNow = Number(req.body.receipt_amount) ||
+      (paidAmt > Number(existing.paid_amount || 0) ? paidAmt - Number(existing.paid_amount || 0) : 0);
+    if (collectedNow > 0) {
+      try {
+        db.insertPayment({
+          member_id: updated.id,
+          member_name: updated.name,
+          amount: collectedNow,
+          payment_type: req.body.receipt_amount ? 'Fee Collection' : 'Payment',
+          payment_method: req.body.payment_method || 'Cash',
+          notes: req.body.payment_notes || `Fee payment for ${updated.plan}`,
+          payment_date: new Date().toISOString().split('T')[0],
+        });
+      } catch (_) {}
+    }
+
     // If renewed or paid, send receipt if requested
     if (req.body.send_receipt && updated.phone) {
       try {
@@ -728,14 +862,16 @@ app.delete('/api/members/:id', (req, res) => {
 // ── 5. Attendance Feed & Statistics ───────────────────────────────────────
 app.get('/api/attendance/feed', (req, res) => {
   const limit = Math.min(parseInt(req.query.limit, 10) || 100, 1000);
-  const feed = db.getRecentAttendance(limit);
-  res.json({ success: true, count: feed.length, feed });
+  const dateStr = req.query.date ? String(req.query.date).trim() : null;
+  const feed = db.getRecentAttendance(limit, dateStr);
+  res.json({ success: true, count: feed.length, date: dateStr, feed });
 });
 
 app.get('/api/stats', (req, res) => {
+  const dateStr = req.query.date ? String(req.query.date).trim() : null;
   const members = db.getAllMembers();
-  const todayCheckins = db.getTodayCheckinsCount();
-  const yesterdayCheckins = db.getYesterdayCheckinsCount();
+  const todayCheckins = db.getTodayCheckinsCount(dateStr);
+  const yesterdayCheckins = db.getYesterdayCheckinsCount(dateStr);
 
   let active = 0;
   let due = 0;
@@ -764,7 +900,7 @@ app.get('/api/stats', (req, res) => {
     if (isVis) {
       visitors++;
       active++;
-    } else if (isExpired || m.status === 'expired') {
+    } else if (isExpired || m.status === 'expired' || m.status === 'deactivated') {
       expired++;
     } else if (m.status === 'due' || dueAmt > 0) {
       due++;
@@ -788,6 +924,161 @@ app.get('/api/stats', (req, res) => {
       whatsappSentToday: db.getWaSentTodayCount(),
     },
   });
+});
+
+// ── 5b. Daily Expenses & Ledger Endpoints ─────────────────────────────────
+app.get('/api/expenses', (req, res) => {
+  try {
+    const startDate = req.query.start_date ? String(req.query.start_date).trim() : null;
+    const endDate = req.query.end_date ? String(req.query.end_date).trim() : null;
+
+    let expenses = [];
+    if (startDate && endDate) {
+      expenses = db.getExpensesByDateRange(startDate, endDate);
+    } else if (startDate) {
+      expenses = db.getExpensesByDateRange(startDate, startDate);
+    } else {
+      expenses = db.getAllExpenses();
+    }
+
+    const totalExpenses = expenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+    res.json({
+      success: true,
+      count: expenses.length,
+      total_expenses: totalExpenses,
+      expenses,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/expenses', (req, res) => {
+  try {
+    const { title, category, amount, payment_method, notes, expense_date } = req.body;
+    if (!title || !String(title).trim()) {
+      return res.status(400).json({ success: false, message: 'Expense title is required' });
+    }
+    const numAmount = Number(amount);
+    if (isNaN(numAmount) || numAmount <= 0) {
+      return res.status(400).json({ success: false, message: 'Valid positive amount is required' });
+    }
+
+    const dateStr =
+      expense_date && String(expense_date).trim()
+        ? String(expense_date).trim().split('T')[0]
+        : db.toLocalDateStr(new Date());
+
+    const payload = {
+      title: String(title).trim(),
+      category: category && String(category).trim() ? String(category).trim() : 'General',
+      amount: numAmount,
+      payment_method: payment_method && String(payment_method).trim() ? String(payment_method).trim() : 'Cash',
+      notes: notes ? String(notes).trim() : '',
+      expense_date: dateStr,
+      created_at: new Date().toISOString(),
+    };
+
+    const result = db.insertExpense(payload);
+    const created = {
+      id: Number(result.lastInsertRowid),
+      ...payload,
+    };
+
+    broadcast('expense:new', created);
+    res.status(201).json({ success: true, expense: created });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.put('/api/expenses/:id', (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const existing = db.getExpenseById(id);
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Expense not found' });
+    }
+
+    const updated = {
+      id,
+      title: req.body.title !== undefined ? String(req.body.title).trim() : existing.title,
+      category: req.body.category !== undefined ? String(req.body.category).trim() : existing.category,
+      amount: req.body.amount !== undefined ? (Number(req.body.amount) || 0) : Number(existing.amount),
+      payment_method:
+        req.body.payment_method !== undefined ? String(req.body.payment_method).trim() : existing.payment_method,
+      notes: req.body.notes !== undefined ? String(req.body.notes).trim() : (existing.notes || ''),
+      expense_date:
+        req.body.expense_date !== undefined
+          ? String(req.body.expense_date).trim().split('T')[0]
+          : existing.expense_date,
+    };
+
+    db.updateExpense(updated);
+    broadcast('expense:updated', updated);
+    res.json({ success: true, expense: updated });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.delete('/api/expenses/:id', (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const existing = db.getExpenseById(id);
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Expense not found' });
+    }
+
+    db.deleteExpense(id);
+    broadcast('expense:deleted', { id });
+    res.json({ success: true, message: 'Expense deleted' });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── Ledger & Financial Report: GET /api/ledger/report ─────────────────────
+app.get('/api/ledger/report', (req, res) => {
+  try {
+    const { start_date, end_date } = req.query;
+    const report = db.getLedgerReport(start_date, end_date);
+    res.json({ success: true, report });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/payments', (req, res) => {
+  try {
+    const { member_id, member_name, amount, payment_type, payment_method, notes, payment_date } = req.body;
+    if (!amount || Number(amount) <= 0) {
+      return res.status(400).json({ success: false, message: 'Valid payment amount is required' });
+    }
+    const payResult = db.insertPayment({
+      member_id: member_id || null,
+      member_name: member_name || 'Walk-in Member',
+      amount: Number(amount),
+      payment_type: payment_type || 'Fee',
+      payment_method: payment_method || 'Cash',
+      notes: notes || '',
+      payment_date: payment_date || new Date().toISOString().split('T')[0],
+    });
+    const createdPayment = {
+      id: Number(payResult.lastInsertRowid),
+      member_id,
+      member_name: member_name || 'Walk-in Member',
+      amount: Number(amount),
+      payment_type: payment_type || 'Fee',
+      payment_method: payment_method || 'Cash',
+      notes: notes || '',
+      payment_date: payment_date || new Date().toISOString().split('T')[0],
+    };
+    broadcast('payment:new', createdPayment);
+    res.status(201).json({ success: true, payment: createdPayment });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // ── 6. WhatsApp Anti-Ban Automation Endpoints ──────────────────────────────
@@ -868,7 +1159,15 @@ app.post('/api/whatsapp/send', (req, res) => {
       item,
     });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    const isDisconnected = err.code === 'WHATSAPP_DISCONNECTED' || err.message.includes('connect');
+    const isLimit = err.code === 'DAILY_LIMIT_REACHED' || err.message.includes('limit');
+    const statusCode = (isDisconnected || isLimit || err.code === 'NO_PHONE') ? 400 : 500;
+    res.status(statusCode).json({
+      success: false,
+      code: err.code || (isDisconnected ? 'WHATSAPP_DISCONNECTED' : (isLimit ? 'DAILY_LIMIT_REACHED' : 'ERROR')),
+      message: err.message,
+      error: err.message,
+    });
   }
 });
 
@@ -876,7 +1175,10 @@ app.post('/api/whatsapp/send', (req, res) => {
 app.post('/api/whatsapp/send-test', (req, res) => {
   try {
     const { phone } = req.body;
-    const targetPhone = phone || '+92 300 1234567';
+    const targetPhone = String(phone || '').trim();
+    if (!targetPhone) {
+      return res.status(400).json({ success: false, code: 'NO_PHONE', message: 'Valid phone number is required' });
+    }
     const settings = whatsappService.getSettings();
 
     const sampleText =
@@ -898,7 +1200,15 @@ app.post('/api/whatsapp/send-test', (req, res) => {
       item,
     });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    const isDisconnected = err.code === 'WHATSAPP_DISCONNECTED' || err.message.includes('connect');
+    const isLimit = err.code === 'DAILY_LIMIT_REACHED' || err.message.includes('limit');
+    const statusCode = (isDisconnected || isLimit || err.code === 'NO_PHONE') ? 400 : 500;
+    res.status(statusCode).json({
+      success: false,
+      code: err.code || (isDisconnected ? 'WHATSAPP_DISCONNECTED' : (isLimit ? 'DAILY_LIMIT_REACHED' : 'ERROR')),
+      message: err.message,
+      error: err.message,
+    });
   }
 });
 
@@ -913,7 +1223,15 @@ app.post('/api/whatsapp/send-expiry-alerts', (req, res) => {
       items: result.items,
     });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    const isDisconnected = err.code === 'WHATSAPP_DISCONNECTED' || err.message.includes('connect');
+    const isLimit = err.code === 'DAILY_LIMIT_REACHED' || err.message.includes('limit');
+    const statusCode = (isDisconnected || isLimit || err.code === 'NO_PHONE') ? 400 : 500;
+    res.status(statusCode).json({
+      success: false,
+      code: err.code || (isDisconnected ? 'WHATSAPP_DISCONNECTED' : (isLimit ? 'DAILY_LIMIT_REACHED' : 'ERROR')),
+      message: err.message,
+      error: err.message,
+    });
   }
 });
 
@@ -937,7 +1255,15 @@ app.post('/api/whatsapp/broadcast', (req, res) => {
       count: result.count,
     });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    const isDisconnected = err.code === 'WHATSAPP_DISCONNECTED' || err.message.includes('connect');
+    const isLimit = err.code === 'DAILY_LIMIT_REACHED' || err.message.includes('limit');
+    const statusCode = (isDisconnected || isLimit || err.code === 'NO_PHONE') ? 400 : 500;
+    res.status(statusCode).json({
+      success: false,
+      code: err.code || (isDisconnected ? 'WHATSAPP_DISCONNECTED' : (isLimit ? 'DAILY_LIMIT_REACHED' : 'ERROR')),
+      message: err.message,
+      error: err.message,
+    });
   }
 });
 
@@ -1036,6 +1362,25 @@ app.post('/api/whatsapp/send-real', async (req, res) => {
     }
 
     if (immediate) {
+      whatsappService.checkDailyRollover();
+      const realStatus = realWhatsAppManager.getStatus();
+      if (!realStatus.isConnected) {
+        return res.status(400).json({
+          success: false,
+          code: 'WHATSAPP_DISCONNECTED',
+          message: 'First connect the WhatsApp',
+          error: 'First connect the WhatsApp',
+        });
+      }
+      const settings = whatsappService.getSettings();
+      if (db.getWaSentTodayCount() >= settings.daily_limit) {
+        return res.status(400).json({
+          success: false,
+          code: 'DAILY_LIMIT_REACHED',
+          message: 'Today message limit reached so try tomorrow',
+          error: 'Today message limit reached so try tomorrow',
+        });
+      }
       // Direct real dispatch
       const result = await realWhatsAppManager.sendRealMessage(phone, text);
       res.json({
@@ -1057,13 +1402,26 @@ app.post('/api/whatsapp/send-real', async (req, res) => {
       });
     }
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    const isDisconnected = err.code === 'WHATSAPP_DISCONNECTED' || err.message.includes('connect');
+    const isLimit = err.code === 'DAILY_LIMIT_REACHED' || err.message.includes('limit');
+    const statusCode = (isDisconnected || isLimit || err.code === 'NO_PHONE') ? 400 : 500;
+    res.status(statusCode).json({
+      success: false,
+      code: err.code || (isDisconnected ? 'WHATSAPP_DISCONNECTED' : (isLimit ? 'DAILY_LIMIT_REACHED' : 'ERROR')),
+      message: err.message,
+      error: err.message,
+    });
   }
 });
 
 // ── Startup & Server Launch ───────────────────────────────────────────────
 async function start() {
   // Production mode: start with clean database (no dummy seeding)
+
+  server.on('error', (err) => {
+    appendLog(`SERVER LISTEN ERROR on port ${PORT}: ${err && err.message ? err.message : err}`);
+    console.error('[FATAL] Server failed to listen:', err);
+  });
 
   server.listen(PORT, '0.0.0.0', () => {
     const ips = getLocalIpAddresses();

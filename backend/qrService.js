@@ -1,10 +1,9 @@
 const QRCode = require('qrcode');
 const path = require('path');
 const fs = require('fs');
+const { QR_DIR } = require('./dataPaths');
 
-const QR_DIR = path.join(__dirname, 'public', 'qrcodes');
-
-// Ensure output directory exists
+// QR codes & check-in photos live in %APPDATA%\LaFitnessGym\qrcodes (see dataPaths.js)
 if (!fs.existsSync(QR_DIR)) {
   fs.mkdirSync(QR_DIR, { recursive: true });
 }

@@ -13,6 +13,7 @@ const qrcodeTerminal = require('qrcode-terminal');
 const fs = require('fs');
 const path = require('path');
 const dns = require('dns');
+const { AUTH_DIR, QR_DIR: DATA_QR_DIR } = require('./dataPaths');
 
 // Force IPv4 first and add DNS fallback for web.whatsapp.com when Windows/Emulator DNS blips
 try {
@@ -73,7 +74,8 @@ dns.lookup = function (hostname, options, callback) {
  */
 class RealWhatsAppManager {
   constructor() {
-    this.authDir = path.join(__dirname, 'whatsapp_auth_session');
+    // Session lives in %APPDATA%\LaFitnessGym\whatsapp_auth_session (see dataPaths.js)
+    this.authDir = AUTH_DIR;
     this.sock = null;
     this.status = 'disconnected'; // 'disconnected' | 'connecting' | 'qr_ready' | 'connected'
     this.qrCodeRaw = null;
@@ -630,12 +632,15 @@ class RealWhatsAppManager {
       let imageBuffer = options.imageBuffer || null;
       if (!imageBuffer && options.imagePath) {
         try {
-          const publicCandidate = path.join(
-            __dirname,
-            'public',
-            String(options.imagePath).replace(/^[/\\]+/, '')
-          );
-          if (fs.existsSync(publicCandidate)) {
+          const relPath = String(options.imagePath).replace(/^[/\\]+/, '');
+          // '/qrcodes/xyz.png' -> %APPDATA%\LaFitnessGym\qrcodes\xyz.png
+          const dataCandidate = relPath.toLowerCase().startsWith('qrcodes')
+            ? path.join(DATA_QR_DIR, path.basename(relPath))
+            : null;
+          const publicCandidate = path.join(__dirname, 'public', relPath);
+          if (dataCandidate && fs.existsSync(dataCandidate)) {
+            imageBuffer = fs.readFileSync(dataCandidate);
+          } else if (fs.existsSync(publicCandidate)) {
             imageBuffer = fs.readFileSync(publicCandidate);
           } else if (fs.existsSync(options.imagePath)) {
             imageBuffer = fs.readFileSync(options.imagePath);

@@ -256,8 +256,8 @@ class _SidebarState extends State<Sidebar> with SingleTickerProviderStateMixin {
                   progress: progress,
                 ),
                 _SidebarItem(
-                  icon: Icons.bar_chart_rounded,
-                  title: 'Analytics',
+                  icon: Icons.analytics_rounded,
+                  title: 'Analytics & Ledger',
                   index: 2,
                   selectedIndex: widget.selectedIndex,
                   onItemSelected: widget.onItemSelected,

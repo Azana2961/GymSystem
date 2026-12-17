@@ -50,7 +50,7 @@ class _MemberFormDialogState extends State<MemberFormDialog> {
     );
 
     _includeJoiningFee = _settings.enableJoiningFee;
-    _selectedPaymentMethod = _settings.paymentMethods.first;
+    _selectedPaymentMethod = _settings.paymentMethods.isNotEmpty ? _settings.paymentMethods.first : 'Cash';
 
     if (m != null) {
       _isVisitor = m.isVisitor;
@@ -781,31 +781,39 @@ class _MemberFormDialogState extends State<MemberFormDialog> {
                       style: TextStyle(color: AppColors.textSecondary, fontSize: 13, fontWeight: FontWeight.w600),
                     ),
                     const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: _settings.paymentMethods.map((method) {
-                        final isSelected = _selectedPaymentMethod == method;
-                        return ChoiceChip(
-                          avatar: isSelected
-                              ? const Icon(Icons.check_rounded, color: Colors.black, size: 16)
-                              : null,
-                          label: Text(method),
-                          selected: isSelected,
-                          onSelected: (_) => setState(() => _selectedPaymentMethod = method),
-                          selectedColor: AppColors.primary,
-                          backgroundColor: AppColors.background,
-                          labelStyle: TextStyle(
-                            color: isSelected ? Colors.black : AppColors.textSecondary,
-                            fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
-                            fontSize: 12,
-                          ),
-                          side: BorderSide(
-                            color: isSelected ? AppColors.primary : AppColors.border,
-                            width: 1,
-                          ),
+                    Builder(
+                      builder: (context) {
+                        final methods = _settings.paymentMethods.isNotEmpty ? _settings.paymentMethods : ['Cash'];
+                        if (!methods.contains(_selectedPaymentMethod)) {
+                          _selectedPaymentMethod = methods.first;
+                        }
+                        return Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: methods.map((method) {
+                            final isSelected = _selectedPaymentMethod == method;
+                            return ChoiceChip(
+                              avatar: isSelected
+                                  ? const Icon(Icons.check_rounded, color: Colors.black, size: 16)
+                                  : null,
+                              label: Text(method),
+                              selected: isSelected,
+                              onSelected: (_) => setState(() => _selectedPaymentMethod = method),
+                              selectedColor: AppColors.primary,
+                              backgroundColor: AppColors.background,
+                              labelStyle: TextStyle(
+                                color: isSelected ? Colors.black : AppColors.textSecondary,
+                                fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+                                fontSize: 12,
+                              ),
+                              side: BorderSide(
+                                color: isSelected ? AppColors.primary : AppColors.border,
+                                width: 1,
+                              ),
+                            );
+                          }).toList(),
                         );
-                      }).toList(),
+                      },
                     ),
                     const SizedBox(height: 28),
                   ],

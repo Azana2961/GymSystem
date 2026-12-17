@@ -32,6 +32,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final TextEditingController _dueTemplateCtrl = TextEditingController(text: AppSettings.instance.templateDue);
   final TextEditingController _expiredTemplateCtrl = TextEditingController(text: AppSettings.instance.templateExpired);
   bool _savingTemplates = false;
+
+  // App Security & Master Password
+  final TextEditingController _passwordCtrl = TextEditingController(text: AppSettings.instance.appPassword);
+  bool _obscurePasswordInSettings = true;
+  bool _savingPassword = false;
+
   Map<String, dynamic>? _realWaStatus;
   Timer? _waStatusPoller;
 
@@ -60,6 +66,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _sendWelcomeMessage = _settings.sendWelcomeMessage;
     _dueTemplateCtrl.text = _settings.templateDue;
     _expiredTemplateCtrl.text = _settings.templateExpired;
+    _passwordCtrl.text = _settings.appPassword;
   }
 
   Future<void> _loadSettings() async {
@@ -118,13 +125,54 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _newPaymentMethodCtrl.dispose();
     _dueTemplateCtrl.dispose();
     _expiredTemplateCtrl.dispose();
+    _passwordCtrl.dispose();
     super.dispose();
   }
 
+  Future<void> _savePassword() async {
+    final newPass = _passwordCtrl.text.trim();
+    if (newPass.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Password cannot be empty.'),
+          backgroundColor: AppColors.warning,
+        ),
+      );
+      return;
+    }
+
+    setState(() => _savingPassword = true);
+    _settings.appPassword = newPass;
+    final ok = await _settings.syncToServer();
+
+    if (mounted) {
+      setState(() => _savingPassword = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            ok
+                ? 'Master access password successfully updated!'
+                : 'Password updated locally (server offline).',
+          ),
+          backgroundColor: ok ? AppColors.success : AppColors.warning,
+        ),
+      );
+    }
+  }
+
   // --- Payment Methods Management ---
-  void _addPaymentMethod() {
+  Future<void> _addPaymentMethod() async {
     final name = _newPaymentMethodCtrl.text.trim();
-    if (name.isEmpty) return;
+    if (name.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Please enter a payment method name (e.g. SadaPay, NayaPay).'),
+          backgroundColor: AppColors.warning,
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
     if (_paymentMethods.any((m) => m.toLowerCase() == name.toLowerCase())) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -139,10 +187,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _newPaymentMethodCtrl.clear();
     });
     _settings.paymentMethods = List<String>.from(_paymentMethods);
-    _settings.syncToServer();
+    _settings.notifyChanged();
+    final ok = await _settings.syncToServer();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(ok
+              ? 'Payment method "$name" added & synced across all forms!'
+              : 'Payment method "$name" added locally.'),
+          backgroundColor: ok ? AppColors.success : AppColors.warning,
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
   }
 
-  void _removePaymentMethod(int index) {
+  Future<void> _removePaymentMethod(int index) async {
     if (_paymentMethods.length <= 1) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -152,11 +212,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
       );
       return;
     }
+    final removed = _paymentMethods[index];
     setState(() {
       _paymentMethods.removeAt(index);
     });
     _settings.paymentMethods = List<String>.from(_paymentMethods);
-    _settings.syncToServer();
+    _settings.notifyChanged();
+    final ok = await _settings.syncToServer();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(ok
+              ? 'Payment method "$removed" removed & synced.'
+              : 'Payment method "$removed" removed locally.'),
+          backgroundColor: ok ? AppColors.success : AppColors.warning,
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
   }
 
   // --- Membership Plan Dialog (Add / Edit) ---
@@ -580,7 +653,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   Wrap(
                                     spacing: 8,
                                     runSpacing: 8,
-                                    children: [3000, 5000, 7500, 10000].map((preset) {
+                                    children: [1000, 2000, 3000, 5000].map((preset) {
                                       final isSelected = _joiningFeeController.text == preset.toString();
                                       return InkWell(
                                         onTap: () {
@@ -1083,6 +1156,113 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ],
                       ),
                     ],
+                  ),
+                ),
+                const SizedBox(height: 20),
+
+                // 3. App Security & Password Protection Card
+                _buildSectionCard(
+                  icon: Icons.security_rounded,
+                  title: 'App Security & Master Access Password',
+                  subtitle: 'Set or change the master password required to launch and open the desktop gym system',
+                  child: Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: AppColors.surfaceLight,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: AppColors.border),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            const Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'Desktop System Master Password',
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 14,
+                                      color: AppColors.textPrimary,
+                                    ),
+                                  ),
+                                  SizedBox(height: 4),
+                                  Text(
+                                    'Whenever the application starts, this password will be required before granting access to dashboard, members, and revenue.',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: AppColors.textMuted,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 16),
+                            SizedBox(
+                              width: 240,
+                              child: TextField(
+                                controller: _passwordCtrl,
+                                obscureText: _obscurePasswordInSettings,
+                                decoration: InputDecoration(
+                                  hintText: 'Enter new password...',
+                                  prefixIcon: const Icon(Icons.lock_outline_rounded, size: 18, color: AppColors.primary),
+                                  suffixIcon: IconButton(
+                                    icon: Icon(
+                                      _obscurePasswordInSettings ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+                                      size: 18,
+                                      color: AppColors.textMuted,
+                                    ),
+                                    onPressed: () {
+                                      setState(() {
+                                        _obscurePasswordInSettings = !_obscurePasswordInSettings;
+                                      });
+                                    },
+                                  ),
+                                  border: const OutlineInputBorder(),
+                                  contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                                  isDense: true,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            ElevatedButton.icon(
+                              onPressed: _savingPassword ? null : _savePassword,
+                              icon: _savingPassword
+                                  ? const SizedBox(
+                                      width: 14,
+                                      height: 14,
+                                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black),
+                                    )
+                                  : const Icon(Icons.save_rounded, size: 16),
+                              label: Text(
+                                _savingPassword ? 'Saving...' : 'Update Password',
+                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                              ),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: AppColors.primary,
+                                foregroundColor: Colors.black,
+                                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        const Row(
+                          children: [
+                            Icon(Icons.info_outline_rounded, size: 14, color: AppColors.textMuted),
+                            SizedBox(width: 6),
+                            Text(
+                              'Default initial password is: admin123. Changes sync across all workstations connected to this local database.',
+                              style: TextStyle(fontSize: 11, color: AppColors.textMuted),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
                 ),
                 const SizedBox(height: 40),

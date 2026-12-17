@@ -43,16 +43,13 @@ class CriticalAlertsWidget extends StatelessWidget {
                 child: TabBarView(
                   children: [
                     ListView(
-                      children: [
-                        ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          leading: const CircleAvatar(
-                            backgroundColor: AppColors.error,
-                            child: Icon(Icons.cancel, color: Colors.white),
+                      children: const [
+                        Padding(
+                          padding: EdgeInsets.symmetric(vertical: 16.0),
+                          child: Text(
+                            'No failed access alerts recorded.',
+                            style: TextStyle(color: AppColors.textSecondary, fontSize: 13),
                           ),
-                          title: const Text('Failed Access: Alex Brown', style: TextStyle(fontWeight: FontWeight.bold)),
-                          subtitle: const Text('Unpaid Fees - Blocked at turnstile'),
-                          trailing: const Text('Just now', style: TextStyle(color: AppColors.error, fontWeight: FontWeight.bold)),
                         ),
                       ],
                     ),

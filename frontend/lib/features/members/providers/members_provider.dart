@@ -20,6 +20,7 @@ class MembersProvider extends ChangeNotifier {
   
   MemberStatusFilter _statusFilter = MemberStatusFilter.all;
   MemberPlanFilter _planFilter = MemberPlanFilter.all;
+  String _selectedPlanName = 'all';
   
   int _currentPage = 0;
   int _rowsPerPage = 10;
@@ -63,17 +64,25 @@ class MembersProvider extends ChangeNotifier {
   bool get sortAscending => _sortAscending;
   MemberStatusFilter get statusFilter => _statusFilter;
   MemberPlanFilter get planFilter => _planFilter;
+  String get selectedPlanName => _selectedPlanName;
   int get currentPage => _currentPage;
   int get rowsPerPage => _rowsPerPage;
   List<MemberModel> get allMembers => _members;
 
   List<MemberModel> get filteredAndSortedMembers {
     List<MemberModel> result = _members.where((m) {
-      // 1. Search Filter
-      final matchesSearch = _searchQuery.isEmpty || 
-          m.name.toLowerCase().contains(_searchQuery.toLowerCase()) ||
-          m.id.toLowerCase().contains(_searchQuery.toLowerCase()) ||
-          m.plan.toLowerCase().contains(_searchQuery.toLowerCase());
+      // 1. Search Filter (by Name, ID, Phone, or Plan)
+      final q = _searchQuery.trim().toLowerCase();
+      final cleanQ = q.replaceAll(RegExp(r'\D'), '');
+      final phone = m.phone?.toLowerCase() ?? '';
+      final cleanPhone = phone.replaceAll(RegExp(r'\D'), '');
+
+      final matchesSearch = q.isEmpty || 
+          m.name.toLowerCase().contains(q) ||
+          m.id.toLowerCase().contains(q) ||
+          m.plan.toLowerCase().contains(q) ||
+          phone.contains(q) ||
+          (cleanQ.length >= 3 && cleanPhone.contains(cleanQ));
           
       if (!matchesSearch) return false;
       
@@ -87,7 +96,9 @@ class MembersProvider extends ChangeNotifier {
       if (_statusFilter == MemberStatusFilter.expiringSoon && !isExpiringSoon) return false;
       
       // 3. Plan Filter
-      if (_planFilter != MemberPlanFilter.all) {
+      if (_selectedPlanName != 'all') {
+        if (!m.plan.toLowerCase().contains(_selectedPlanName.toLowerCase())) return false;
+      } else if (_planFilter != MemberPlanFilter.all) {
         String planName = _planFilter.name.toLowerCase();
         if (!m.plan.toLowerCase().contains(planName)) return false;
       }
@@ -179,6 +190,12 @@ class MembersProvider extends ChangeNotifier {
   
   void setPlanFilter(MemberPlanFilter filter) {
     _planFilter = filter;
+    _currentPage = 0;
+    notifyListeners();
+  }
+
+  void setSelectedPlanName(String planName) {
+    _selectedPlanName = planName;
     _currentPage = 0;
     notifyListeners();
   }

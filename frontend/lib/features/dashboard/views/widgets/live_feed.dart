@@ -12,7 +12,20 @@ import 'package:gym_system/core/services/api_service.dart';
 import 'collect_payment_dialog.dart';
 
 class LiveFeedWidget extends StatefulWidget {
-  const LiveFeedWidget({super.key});
+  final DateTime? selectedDate;
+  final VoidCallback? onPreviousDate;
+  final VoidCallback? onNextDate;
+  final VoidCallback? onPickDate;
+  final VoidCallback? onResetToday;
+
+  const LiveFeedWidget({
+    super.key,
+    this.selectedDate,
+    this.onPreviousDate,
+    this.onNextDate,
+    this.onPickDate,
+    this.onResetToday,
+  });
 
   @override
   State<LiveFeedWidget> createState() => _LiveFeedWidgetState();
@@ -25,6 +38,34 @@ class _LiveFeedWidgetState extends State<LiveFeedWidget> {
 
   static const Color _visitorColor = Color(0xFF00E5FF);
 
+  DateTime get _effectiveDate => widget.selectedDate ?? DateTime.now();
+
+  bool get _isViewingToday {
+    final now = DateTime.now();
+    final d = _effectiveDate;
+    return d.year == now.year && d.month == now.month && d.day == now.day;
+  }
+
+  String _formatDateKey(DateTime d) {
+    final yr = d.year.toString().padLeft(4, '0');
+    final mo = d.month.toString().padLeft(2, '0');
+    final da = d.day.toString().padLeft(2, '0');
+    return '$yr-$mo-$da';
+  }
+
+  String _formatCompactDateLabel(DateTime d) {
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final target = DateTime(d.year, d.month, d.day);
+    final diff = today.difference(target).inDays;
+    final datePart = '${months[d.month - 1]} ${d.day}';
+    if (diff == 0) return 'Today, $datePart';
+    if (diff == 1) return 'Yesterday, $datePart';
+    if (d.year != now.year) return '$datePart, ${d.year}';
+    return datePart;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -33,6 +74,16 @@ class _LiveFeedWidgetState extends State<LiveFeedWidget> {
     _fetchLiveFeed();
     // Poll every 2 seconds for real-time tablet attendance updates
     _poller = Timer.periodic(const Duration(seconds: 2), (_) => _fetchLiveFeed());
+  }
+
+  @override
+  void didUpdateWidget(covariant LiveFeedWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final oldD = oldWidget.selectedDate;
+    final newD = widget.selectedDate;
+    if (oldD?.year != newD?.year || oldD?.month != newD?.month || oldD?.day != newD?.day) {
+      _fetchLiveFeed();
+    }
   }
 
   void _onMembersChanged() {
@@ -48,43 +99,67 @@ class _LiveFeedWidgetState extends State<LiveFeedWidget> {
 
   Future<void> _fetchLiveFeed() async {
     try {
+      final targetDate = _effectiveDate;
+      final dateKey = _formatDateKey(targetDate);
       final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
       final baseUrl = ApiService.instance.baseUrl;
-      final request = await client.getUrl(Uri.parse('$baseUrl/api/attendance/feed?limit=60'));
+      final request = await client.getUrl(
+        Uri.parse('$baseUrl/api/attendance/feed?limit=300&date=$dateKey'),
+      );
       final response = await request.close();
       if (response.statusCode == 200) {
         final body = await response.transform(utf8.decoder).join();
         final json = jsonDecode(body) as Map<String, dynamic>;
         if (json['feed'] is List) {
-          final list = (json['feed'] as List).map((item) {
-            final parsedTime = DateTime.tryParse(item['scanned_at'] ?? '') ?? DateTime.now();
-            final memberExpiry =
-                DateTime.tryParse(item['member_expiry'] ?? '') ?? DateTime.now().add(const Duration(days: 30));
-            final rawStatus = (item['status'] ?? 'paid').toString();
-            final dueAmt = (item['due_amount'] as num?)?.toDouble() ?? 0.0;
-            final isPending = rawStatus == 'due' || dueAmt > 0;
-            final qrToken = item['qr_token']?.toString();
-            final member = MemberModel(
-              id: item['member_id'] ?? qrToken ?? 'M000',
-              name: item['member_name'] ?? 'Member',
-              plan: item['plan'] ?? (rawStatus == 'visitor' ? 'Visitor Pass' : 'Standard Plan'),
-              expiryDate: memberExpiry,
-              isPaymentPending: isPending,
-              dueAmount: dueAmt,
-              phone: item['phone'],
-              qrToken: qrToken,
-            );
-            return AttendanceModel(
-              member: member,
-              checkInTime: parsedTime,
-              statusOverride: rawStatus,
-              visitorPhotoUrl: item['visitor_photo']?.toString(),
-            );
-          }).toList();
+          final list = (json['feed'] as List)
+              .map((item) {
+                final rawTs = (item['scanned_at'] ?? '').toString().trim();
+                final normTs = rawTs.contains('T')
+                    ? rawTs
+                    : (rawTs.isNotEmpty ? '${rawTs.replaceFirst(' ', 'T')}Z' : '');
+                final parsedTime = (DateTime.tryParse(normTs) ?? DateTime.now()).toLocal();
+                final memberExpiry =
+                    DateTime.tryParse(item['member_expiry'] ?? '') ?? DateTime.now().add(const Duration(days: 30));
+                final rawStatus = (item['status'] ?? 'paid').toString();
+                final dueAmt = (item['due_amount'] as num?)?.toDouble() ?? 0.0;
+                final isPending = rawStatus == 'due' || dueAmt > 0;
+                final qrToken = item['qr_token']?.toString();
+                final member = MemberModel(
+                  id: item['member_id'] ?? qrToken ?? 'M000',
+                  name: item['member_name'] ?? 'Member',
+                  plan: item['plan'] ?? (rawStatus == 'visitor' ? 'Visitor Pass' : 'Standard Plan'),
+                  expiryDate: memberExpiry,
+                  isPaymentPending: isPending,
+                  dueAmount: dueAmt,
+                  phone: item['phone'],
+                  qrToken: qrToken,
+                );
+                return AttendanceModel(
+                  member: member,
+                  checkInTime: parsedTime,
+                  statusOverride: rawStatus,
+                  visitorPhotoUrl: item['visitor_photo']?.toString(),
+                );
+              })
+              .where((att) =>
+                  att.checkInTime.year == targetDate.year &&
+                  att.checkInTime.month == targetDate.month &&
+                  att.checkInTime.day == targetDate.day)
+              .toList();
 
-          if (mounted && list.isNotEmpty) {
+          // Safeguard: enforce strictly 1 attendance entry per member per day in the live feed
+          final seenKeys = <String>{};
+          final dedupedList = <AttendanceModel>[];
+          for (final att in list) {
+            final key = (att.member.id.isNotEmpty ? att.member.id : (att.member.qrToken ?? att.member.name)).trim().toUpperCase();
+            if (seenKeys.add(key)) {
+              dedupedList.add(att);
+            }
+          }
+
+          if (mounted) {
             setState(() {
-              _feed = list;
+              _feed = dedupedList;
               _connected = true;
             });
             return;
@@ -141,13 +216,16 @@ class _LiveFeedWidgetState extends State<LiveFeedWidget> {
                       ? AppColors.warning
                       : (isVisitor ? _visitorColor : AppColors.success)));
 
+          final bool isDeactivatedMember = !isAlreadyPaid && (item.isDeactivated || liveMember.isDeactivated);
           final String statusLabel = isAlreadyPaid && (cat == 'expired' || cat == 'due')
               ? 'THIS MONTH FEE PAID'
-              : (cat == 'expired'
-                  ? 'MEMBERSHIP EXPIRED'
-                  : (cat == 'due'
-                      ? 'UDHAAR / PAYMENT DUE'
-                      : (isVisitor ? 'VISITOR GUEST PASS' : 'ACTIVE REGULAR MEMBER')));
+              : (isDeactivatedMember
+                  ? 'ACCOUNT DEACTIVATED (2+ MONTHS EXPIRED)'
+                  : (cat == 'expired'
+                      ? 'MEMBERSHIP EXPIRED'
+                      : (cat == 'due'
+                          ? 'UDHAAR / PAYMENT DUE'
+                          : (isVisitor ? 'VISITOR GUEST PASS' : 'ACTIVE REGULAR MEMBER'))));
 
           return Dialog(
             backgroundColor: AppColors.surface,
@@ -168,7 +246,7 @@ class _LiveFeedWidgetState extends State<LiveFeedWidget> {
                     children: [
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                        decoration: BoxDecoration(
+                        decoration: BoxDecoration (
                           color: accentColor.withValues(alpha: 0.15),
                           borderRadius: BorderRadius.circular(12),
                           border: Border.all(color: accentColor.withValues(alpha: 0.6)),
@@ -469,6 +547,110 @@ class _LiveFeedWidgetState extends State<LiveFeedWidget> {
     );
   }
 
+  Widget _buildDateNavigator({required bool isCompact}) {
+    final isToday = _isViewingToday;
+    final label = _formatCompactDateLabel(_effectiveDate);
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (!isToday && widget.onResetToday != null) ...[
+          InkWell(
+            onTap: widget.onResetToday,
+            borderRadius: BorderRadius.circular(7),
+            child: Container(
+              padding: EdgeInsets.symmetric(horizontal: isCompact ? 6 : 8, vertical: 3.5),
+              decoration: BoxDecoration(
+                color: AppColors.primary.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(7),
+                border: Border.all(color: AppColors.primary.withValues(alpha: 0.5)),
+              ),
+              child: const Text(
+                'Today',
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.bold,
+                  color: AppColors.primary,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+        ],
+        Container(
+          height: isCompact ? 26 : 28,
+          decoration: BoxDecoration(
+            color: AppColors.surfaceLight,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: isToday ? AppColors.border : AppColors.primary.withValues(alpha: 0.55),
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              InkWell(
+                onTap: widget.onPreviousDate,
+                borderRadius: const BorderRadius.horizontal(left: Radius.circular(7)),
+                child: Padding(
+                  padding: EdgeInsets.symmetric(horizontal: isCompact ? 5 : 6, vertical: 3),
+                  child: const Icon(
+                    Icons.chevron_left_rounded,
+                    size: 16,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+              ),
+              InkWell(
+                onTap: widget.onPickDate,
+                child: Container(
+                  padding: EdgeInsets.symmetric(horizontal: isCompact ? 6 : 8),
+                  alignment: Alignment.center,
+                  decoration: const BoxDecoration(
+                    border: Border.symmetric(
+                      vertical: BorderSide(color: AppColors.border, width: 0.8),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.calendar_today_rounded,
+                        size: 11,
+                        color: isToday ? AppColors.primary : AppColors.warning,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: isCompact ? 10.5 : 11.5,
+                          fontWeight: FontWeight.bold,
+                          color: isToday ? AppColors.textPrimary : AppColors.primary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              InkWell(
+                onTap: isToday ? null : widget.onNextDate,
+                borderRadius: const BorderRadius.horizontal(right: Radius.circular(7)),
+                child: Padding(
+                  padding: EdgeInsets.symmetric(horizontal: isCompact ? 5 : 6, vertical: 3),
+                  child: Icon(
+                    Icons.chevron_right_rounded,
+                    size: 16,
+                    color: isToday ? AppColors.textMuted.withValues(alpha: 0.35) : AppColors.textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final activeList = _feed.where((a) => a.category == 'active').toList();
@@ -477,104 +659,133 @@ class _LiveFeedWidgetState extends State<LiveFeedWidget> {
     final visitorList = _feed.where((a) => a.category == 'visitor').toList();
 
     return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // Header
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final isCompactHeader = constraints.maxWidth < 560;
+          return Padding(
+            padding: EdgeInsets.all(isCompactHeader ? 12.0 : 16.0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                // Header with Live Attendance + Scans count + Date Navigator (< Date >) + Live Sync
                 Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text('Live Attendance', style: Theme.of(context).textTheme.titleLarge),
-                    const SizedBox(width: 10),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: AppColors.surfaceLight,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: AppColors.border),
+                    Flexible(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              _isViewingToday ? 'Live Attendance' : 'Attendance History',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                                fontSize: isCompactHeader ? 15.5 : 18,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                            decoration: BoxDecoration(
+                              color: AppColors.surfaceLight,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: AppColors.border),
+                            ),
+                            child: Text(
+                              '${_feed.length} Scans',
+                              style: const TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.bold,
+                                color: AppColors.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                      child: Text(
-                        '${_feed.length} Scans',
-                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: AppColors.textSecondary),
-                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (widget.onPreviousDate != null) ...[
+                          _buildDateNavigator(isCompact: isCompactHeader),
+                          SizedBox(width: isCompactHeader ? 8 : 12),
+                        ],
+                        Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: _connected ? AppColors.success : AppColors.warning,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        if (!isCompactHeader) ...[
+                          const SizedBox(width: 5),
+                          Text(
+                            _connected ? (_isViewingToday ? 'Live Sync' : 'Archive') : 'Offline',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: _connected ? AppColors.success : AppColors.textSecondary,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ],
                 ),
-                Row(
-                  children: [
-                    Container(
-                      width: 8,
-                      height: 8,
-                      decoration: BoxDecoration(
-                        color: _connected ? AppColors.success : AppColors.warning,
-                        shape: BoxShape.circle,
+                SizedBox(height: isCompactHeader ? 10 : 14),
+
+                // 4 Categorized Columns: Active | Due | Expired | Visitor
+                Expanded(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(
+                        child: _buildAttendanceColumn(
+                          title: 'Active',
+                          icon: Icons.check_circle_rounded,
+                          color: AppColors.success,
+                          items: activeList,
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 6),
-                    Text(
-                      _connected ? 'Live Sync' : 'Offline',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: _connected ? AppColors.success : AppColors.textSecondary,
-                        fontWeight: FontWeight.bold,
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: _buildAttendanceColumn(
+                          title: 'Due',
+                          icon: Icons.schedule_rounded,
+                          color: AppColors.warning,
+                          items: dueList,
+                        ),
                       ),
-                    ),
-                  ],
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: _buildAttendanceColumn(
+                          title: 'Expired',
+                          icon: Icons.cancel_rounded,
+                          color: AppColors.error,
+                          items: expiredList,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: _buildAttendanceColumn(
+                          title: 'Visitor',
+                          icon: Icons.camera_alt_rounded,
+                          color: _visitorColor,
+                          items: visitorList,
+                          isVisitorCol: true,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ),
-            const SizedBox(height: 14),
-
-            // 4 Categorized Columns: Active | Due | Expired | Visitor
-            Expanded(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Expanded(
-                    child: _buildAttendanceColumn(
-                      title: 'Active',
-                      icon: Icons.check_circle_rounded,
-                      color: AppColors.success,
-                      items: activeList,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: _buildAttendanceColumn(
-                      title: 'Due',
-                      icon: Icons.schedule_rounded,
-                      color: AppColors.warning,
-                      items: dueList,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: _buildAttendanceColumn(
-                      title: 'Expired',
-                      icon: Icons.cancel_rounded,
-                      color: AppColors.error,
-                      items: expiredList,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: _buildAttendanceColumn(
-                      title: 'Visitor',
-                      icon: Icons.camera_alt_rounded,
-                      color: _visitorColor,
-                      items: visitorList,
-                      isVisitorCol: true,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
+          );
+        },
       ),
     );
   }
@@ -679,6 +890,9 @@ class _LiveFeedWidgetState extends State<LiveFeedWidget> {
                       final timeStr =
                           '${att.checkInTime.hour.toString().padLeft(2, '0')}:${att.checkInTime.minute.toString().padLeft(2, '0')}';
                       final hasPhoto = att.visitorPhotoUrl != null && att.visitorPhotoUrl!.isNotEmpty;
+                      final samePersonScansCount = _feed
+                          .where((x) => x.member.id == att.member.id)
+                          .length;
 
                       return InkWell(
                         onTap: () => _showMemberProfileDialog(context, att),
@@ -703,15 +917,39 @@ class _LiveFeedWidgetState extends State<LiveFeedWidget> {
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    Text(
-                                      liveMember.name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        color: AppColors.textPrimary,
-                                        fontWeight: FontWeight.bold,
-                                        fontSize: 12,
-                                      ),
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            liveMember.name,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              color: AppColors.textPrimary,
+                                              fontWeight: FontWeight.bold,
+                                              fontSize: 12,
+                                            ),
+                                          ),
+                                        ),
+                                        if (samePersonScansCount > 1) ...[
+                                          const SizedBox(width: 4),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 1),
+                                            decoration: BoxDecoration(
+                                              color: color.withValues(alpha: 0.18),
+                                              borderRadius: BorderRadius.circular(6),
+                                            ),
+                                            child: Text(
+                                              '×$samePersonScansCount',
+                                              style: TextStyle(
+                                                color: color,
+                                                fontSize: 9.5,
+                                                fontWeight: FontWeight.bold,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ],
                                     ),
                                     const SizedBox(height: 2),
                                     Text(
@@ -743,6 +981,18 @@ class _LiveFeedWidgetState extends State<LiveFeedWidget> {
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
                                           color: AppColors.success,
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                    ] else if (!isAlreadyPaid && (att.isDeactivated || liveMember.isDeactivated)) ...[
+                                      const SizedBox(height: 2),
+                                      const Text(
+                                        '⚠️ Deactivated (2+ Mo Expired)',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: AppColors.error,
                                           fontSize: 10,
                                           fontWeight: FontWeight.bold,
                                         ),

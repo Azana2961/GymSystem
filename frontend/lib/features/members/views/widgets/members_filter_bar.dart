@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:gym_system/core/constants/app_settings.dart';
 import 'package:gym_system/core/theme/colors.dart';
 import 'package:gym_system/features/members/providers/members_provider.dart';
 
@@ -9,21 +10,36 @@ class MembersFilterBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final availablePlans = AppSettings.instance.plans;
+    final currentSelected = availablePlans.any((p) => p.name == provider.selectedPlanName) ||
+            provider.selectedPlanName == 'all'
+        ? provider.selectedPlanName
+        : 'all';
+
     return Row(
       children: [
         const Text('Plan:', style: TextStyle(color: AppColors.textSecondary)),
         const SizedBox(width: 8),
-        _buildDropdown<MemberPlanFilter>(
-          value: provider.planFilter,
-          items: const [
-            DropdownMenuItem(value: MemberPlanFilter.all, child: Text('All Plans')),
-            DropdownMenuItem(value: MemberPlanFilter.basic, child: Text('Basic Plan')),
-            DropdownMenuItem(value: MemberPlanFilter.silver, child: Text('Silver Plan')),
-            DropdownMenuItem(value: MemberPlanFilter.gold, child: Text('Gold Plan')),
-            DropdownMenuItem(value: MemberPlanFilter.platinum, child: Text('Platinum Plan')),
+        _buildDropdown<String>(
+          value: currentSelected,
+          items: [
+            const DropdownMenuItem(value: 'all', child: Text('All Plans')),
+            ...availablePlans.map(
+              (p) => DropdownMenuItem(
+                value: p.name,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 180),
+                  child: Text(
+                    p.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ),
+            ),
           ],
           onChanged: (val) {
-            if (val != null) provider.setPlanFilter(val);
+            if (val != null) provider.setSelectedPlanName(val);
           },
         ),
         const Spacer(),

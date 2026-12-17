@@ -64,19 +64,28 @@ class ExportService {
   }
 
   // ──────────────────────────────────────────────────────────────────────────
-  // 1. ANALYTICS CSV (EXCEL) EXPORT
+  // 1. ANALYTICS & LEDGER CSV (EXCEL) EXPORT
   // ──────────────────────────────────────────────────────────────────────────
   Future<ExportResult> exportAnalyticsCsv({
     required MonthlyAnalyticsReport report,
     required double effectiveRevenue,
     required List<DefaulterRecord> udhaarList,
     required double totalUdhaar,
+    List<Map<String, dynamic>>? expenses,
+    List<Map<String, dynamic>>? payments,
+    double? totalExpenses,
+    double? netBalance,
+    String? dateRangeLabel,
   }) async {
     try {
       final now = DateTime.now();
       final dateSlug = '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}';
-      final safeMonth = report.monthLabel.replaceAll(' ', '_').replaceAll('(', '').replaceAll(')', '');
-      final fileName = 'LaFitness_Revenue_Report_${safeMonth}_$dateSlug.csv';
+      final safeRange = (dateRangeLabel ?? report.monthLabel)
+          .replaceAll(' ', '_')
+          .replaceAll('(', '')
+          .replaceAll(')', '')
+          .replaceAll('/', '-');
+      final fileName = 'LaFitness_Ledger_Report_${safeRange}_$dateSlug.csv';
 
       final dir = await _getTargetDirectory();
       final file = File('${dir.path}${Platform.pathSeparator}$fileName');
@@ -87,24 +96,60 @@ class ExportService {
       buf.write('\uFEFF');
 
       // Title & Generation Metadata
-      buf.writeln('"LÁ FITNESS GYM - MONTHLY REVENUE & OPERATIONAL REPORT"');
-      buf.writeln('"Report Month:","${report.monthLabel}"');
+      buf.writeln('"LÁ FITNESS GYM - UNIFIED ANALYTICS & LEDGER REPORT"');
+      buf.writeln('"Reporting Period:","${dateRangeLabel ?? report.monthLabel}"');
       buf.writeln('"Generated On:","${now.toLocal()}"');
       buf.writeln('"Club:","Lá Fitness Club Management"');
       buf.writeln('');
 
       // Section 1: Executive KPI Metrics
-      buf.writeln('"EXECUTIVE KPI SUMMARY"');
+      buf.writeln('"EXECUTIVE FINANCIAL SUMMARY"');
       buf.writeln('"Metric","Value","Benchmark / Details"');
-      buf.writeln('"Total Monthly Revenue","Rs. ${AppSettings.formatAmount(effectiveRevenue)}","${report.revenueTrend} vs prior quarters"');
-      buf.writeln('"Base Memberships Revenue","Rs. ${AppSettings.formatAmount(report.baseMembershipRevenue)}","Core subscription fees"');
-      buf.writeln('"Joining & PT Revenue","Rs. ${AppSettings.formatAmount(report.joiningAndPtRevenue)}","New admissions and personal training"');
+      buf.writeln('"Total Range Revenue","Rs. ${AppSettings.formatAmount(effectiveRevenue)}","Total collected payments"');
+      if (totalExpenses != null) {
+        buf.writeln('"Total Range Expenses","Rs. ${AppSettings.formatAmount(totalExpenses)}","Operating & maintenance costs"');
+        final net = netBalance ?? (effectiveRevenue - totalExpenses);
+        final netPrefix = net >= 0 ? '+ Net Profit' : '- Deficit';
+        buf.writeln('"$netPrefix","Rs. ${AppSettings.formatAmount(net)}","Revenue minus operational costs"');
+      }
       buf.writeln('"Active Members Count","${report.activeMembers} Members","+${report.newSignups} new enrollments"');
       buf.writeln('"Pending Dues (Udhaar)","Rs. ${AppSettings.formatAmount(totalUdhaar)}","${udhaarList.length} outstanding accounts"');
       buf.writeln('"Average Daily Footfall","${report.dailyFootfall} Visitors/day","${AppSettings.formatAmount(report.totalCheckins)} check-ins total"');
       buf.writeln('');
 
-      // Section 2: Revenue By Payment Channels
+      // Section 2: Operational Expenses (Itemized)
+      if (expenses != null && expenses.isNotEmpty) {
+        buf.writeln('"OPERATIONAL EXPENSES (ITEMIZED)"');
+        buf.writeln('"Date","Description / Title","Payment Method","Amount (Rs.)"');
+        for (final exp in expenses) {
+          final d = exp['expense_date'] ?? exp['date'] ?? '';
+          final desc = (exp['title'] ?? exp['notes'] ?? '').toString().replaceAll('"', '""');
+          final m = exp['payment_method'] ?? 'Cash';
+          final amt = (exp['amount'] as num?)?.toDouble() ?? 0.0;
+          buf.writeln('"$d","$desc","$m","Rs. ${AppSettings.formatAmount(amt)}"');
+        }
+        buf.writeln('');
+      }
+
+      // Section 3: Revenue & Member Collections (Itemized)
+      if (payments != null && payments.isNotEmpty) {
+        buf.writeln('"REVENUE & MEMBER COLLECTIONS (ITEMIZED)"');
+        buf.writeln('"Date","Receipt #","Member Name","Phone","Plan","Payment Method","Type / Notes","Amount (Rs.)"');
+        for (final p in payments) {
+          final d = p['payment_date'] ?? '';
+          final rc = p['receipt_number'] ?? '';
+          final name = (p['member_name'] ?? '').toString().replaceAll('"', '""');
+          final phone = p['member_phone'] ?? '';
+          final plan = p['member_plan'] ?? '';
+          final m = p['payment_method'] ?? 'Cash';
+          final notes = (p['notes'] ?? p['payment_type'] ?? '').toString().replaceAll('"', '""');
+          final amt = (p['amount'] as num?)?.toDouble() ?? 0.0;
+          buf.writeln('"$d","$rc","$name","$phone","$plan","$m","$notes","Rs. ${AppSettings.formatAmount(amt)}"');
+        }
+        buf.writeln('');
+      }
+
+      // Section 4: Revenue By Payment Channels
       buf.writeln('"REVENUE RECONCILIATION BY PAYMENT CHANNEL"');
       buf.writeln('"Payment Channel","Share (%)","Estimated Collected (Rs.)"');
       for (final entry in report.paymentMethods.entries) {
@@ -113,17 +158,7 @@ class ExportService {
       }
       buf.writeln('');
 
-      // Section 3: Membership Tiers Distribution
-      buf.writeln('"ACTIVE MEMBERSHIP TIERS BREAKDOWN"');
-      buf.writeln('"Membership Tier","Active Member Count","Share of Roster"');
-      final totalPlanMembers = report.planMembers.values.fold<int>(0, (s, c) => s + c);
-      for (final entry in report.planMembers.entries) {
-        final pct = totalPlanMembers > 0 ? ((entry.value / totalPlanMembers) * 100).toStringAsFixed(1) : '0.0';
-        buf.writeln('"${entry.key}","${entry.value} Members","$pct%"');
-      }
-      buf.writeln('');
-
-      // Section 4: Outstanding Dues (Udhaar) Roster
+      // Section 5: Outstanding Dues (Udhaar) Roster
       buf.writeln('"OUTSTANDING DUES (UDHAAR) ACTIONABLE LIST"');
       buf.writeln('"Member ID","Full Name","Phone Number","Plan Tier","Overdue Days","Pending Udhaar (Rs.)"');
       if (udhaarList.isEmpty) {
@@ -135,17 +170,6 @@ class ExportService {
         }
       }
       buf.writeln('');
-
-      // Section 5: Monthly Revenue Growth Benchmark
-      buf.writeln('"HISTORICAL REVENUE GROWTH (LAST QUARTERS)"');
-      buf.writeln('"Month","Base Revenue (Rs.)","PT & Joining (Rs.)","Total Revenue (Rs.)"');
-      for (int i = 0; i < report.historyMonths.length; i++) {
-        final mName = report.historyMonths[i];
-        final bRev = i < report.historyBaseRevenue.length ? report.historyBaseRevenue[i] : 0.0;
-        final pRev = i < report.historyPtRevenue.length ? report.historyPtRevenue[i] : 0.0;
-        final tot = bRev + pRev;
-        buf.writeln('"$mName","Rs. ${AppSettings.formatAmount(bRev)}","Rs. ${AppSettings.formatAmount(pRev)}","Rs. ${AppSettings.formatAmount(tot)}"');
-      }
 
       await file.writeAsString(buf.toString());
       await openExportedFile(file.path);
@@ -174,12 +198,21 @@ class ExportService {
     required double effectiveRevenue,
     required List<DefaulterRecord> udhaarList,
     required double totalUdhaar,
+    List<Map<String, dynamic>>? expenses,
+    List<Map<String, dynamic>>? payments,
+    double? totalExpenses,
+    double? netBalance,
+    String? dateRangeLabel,
   }) async {
     try {
       final now = DateTime.now();
       final dateSlug = '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}';
-      final safeMonth = report.monthLabel.replaceAll(' ', '_').replaceAll('(', '').replaceAll(')', '');
-      final fileName = 'LaFitness_Revenue_Report_${safeMonth}_$dateSlug.pdf';
+      final safeRange = (dateRangeLabel ?? report.monthLabel)
+          .replaceAll(' ', '_')
+          .replaceAll('(', '')
+          .replaceAll(')', '')
+          .replaceAll('/', '-');
+      final fileName = 'LaFitness_Ledger_Report_${safeRange}_$dateSlug.pdf';
 
       final dir = await _getTargetDirectory();
       final file = File('${dir.path}${Platform.pathSeparator}$fileName');

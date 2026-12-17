@@ -13,11 +13,16 @@ class AttendanceModel {
     this.visitorPhotoUrl,
   });
 
+  bool get isDeactivated {
+    final s = (statusOverride ?? '').toLowerCase();
+    return s == 'deactivated' || member.isDeactivated;
+  }
+
   /// Returns one of: 'active', 'due', 'expired', 'visitor'
   String get category {
     final s = (statusOverride ?? '').toLowerCase();
     if (s == 'visitor' || member.isVisitor) return 'visitor';
-    if (s == 'expired') return 'expired';
+    if (s == 'deactivated' || s == 'expired' || member.isDeactivated) return 'expired';
     if (s == 'due' || member.isPaymentPending) return 'due';
     final daysToExpire = member.expiryDate.difference(DateTime.now()).inDays;
     if (daysToExpire < 0) return 'expired';

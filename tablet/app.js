@@ -268,6 +268,8 @@ class TabletKioskApp {
     this.heartbeatTimer = null;
     this.cachedMembersCount = 0;
     this.pendingScansCount = 0;
+    this.checkedInTodaySet = new Set();
+    this.checkedInDateKey = this.getLocalDateKey();
 
     // Camera settings
     this.facingMode = localStorage.getItem('gym_camera_facing') || 'environment'; // 'user' for front, 'environment' for back
@@ -578,6 +580,46 @@ class TabletKioskApp {
     }
   }
 
+  getLocalDateKey() {
+    const d = new Date();
+    const yr = d.getFullYear();
+    const mo = String(d.getMonth() + 1).padStart(2, '0');
+    const da = String(d.getDate()).padStart(2, '0');
+    return `${yr}-${mo}-${da}`;
+  }
+
+  ensureCheckedInTodayFresh() {
+    const today = this.getLocalDateKey();
+    if (this.checkedInDateKey !== today) {
+      this.checkedInDateKey = today;
+      this.checkedInTodaySet = new Set();
+    }
+  }
+
+  isCheckedInToday(token, member = null) {
+    this.ensureCheckedInTodayFresh();
+    const candidates = [token, member?.id, member?.qr_token].filter(Boolean);
+    for (const c of candidates) {
+      const s = String(c).trim();
+      if (this.checkedInTodaySet.has(s) || this.checkedInTodaySet.has(s.toUpperCase())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  markCheckedInToday(token, member = null) {
+    this.ensureCheckedInTodayFresh();
+    const candidates = [token, member?.id, member?.qr_token].filter(Boolean);
+    for (const c of candidates) {
+      const s = String(c).trim();
+      if (s) {
+        this.checkedInTodaySet.add(s);
+        this.checkedInTodaySet.add(s.toUpperCase());
+      }
+    }
+  }
+
   async syncMembersFromPC(manual = false) {
     try {
       const res = await fetch(`${this.serverUrl}/api/members/sync`, { method: 'GET', cache: 'no-store' });
@@ -585,6 +627,13 @@ class TabletKioskApp {
         const json = await res.json();
         if (json.success && Array.isArray(json.members)) {
           const count = await this.db.upsertMembers(json.members);
+          if (Array.isArray(json.checked_in_today)) {
+            this.checkedInDateKey = this.getLocalDateKey();
+            this.checkedInTodaySet = new Set();
+            for (const t of json.checked_in_today) {
+              this.markCheckedInToday(t);
+            }
+          }
           await this.updateCounters();
           if (manual) {
             this.showToast(`Synced ${count} members to tablet offline storage!`);
@@ -717,8 +766,17 @@ class TabletKioskApp {
     if (this.isScanningPaused) return;
     if (!qrToken || !qrToken.trim()) return;
 
-    this.isScanningPaused = true;
     const cleanToken = qrToken.trim();
+
+    // Debounce: prevent continuous capturing of the same QR if held in front of the camera
+    const now = Date.now();
+    if (this.lastScannedQr === cleanToken && this.lastScanTime && (now - this.lastScanTime < 12000)) {
+      return;
+    }
+    this.lastScannedQr = cleanToken;
+    this.lastScanTime = now;
+
+    this.isScanningPaused = true;
     console.log('[Scan] QR token detected:', cleanToken);
 
     // If QR is an auto-connect setup QR code from PC
@@ -741,6 +799,7 @@ class TabletKioskApp {
 
     // Preview member status locally ('visitor' -> Blue, 'due' -> Orange, 'expired' -> Red, 'paid' -> Green)
     const cachedMember = await this.db.findMember(cleanToken);
+    const isAlreadyToday = this.isCheckedInToday(cleanToken, cachedMember);
     const isVisitorQr =
       cleanToken.toUpperCase().startsWith('VIS-') ||
       (cachedMember && (cachedMember.status === 'visitor' || String(cachedMember.plan || '').toLowerCase().includes('visitor')));
@@ -750,6 +809,21 @@ class TabletKioskApp {
       if (cachedMember.expiry_date && new Date(cachedMember.expiry_date) < new Date()) {
         previewStatus = 'expired';
       }
+    }
+
+    if (isAlreadyToday) {
+      previewStatus = 'already_checked_in';
+      this.displayScanResult({
+        isOnline: this.isOnline,
+        status: 'already_checked_in',
+        memberName: cachedMember?.name || 'Member',
+        plan: cachedMember?.plan || 'Active Pass',
+        expiryDate: cachedMember?.expiry_date || '',
+        dueAmount: Number(cachedMember?.due_amount || 0),
+        qrToken: cleanToken,
+        visitorPhoto: null
+      });
+      return;
     }
 
     const requiresPhoto = previewStatus === 'visitor' || previewStatus === 'due' || previewStatus === 'expired';
@@ -775,15 +849,17 @@ class TabletKioskApp {
 
         if (res.ok) {
           const json = await res.json();
+          this.markCheckedInToday(cleanToken, json.member || cachedMember);
+          const isAlready = json.already_checked_in || json.status === 'already_checked_in';
           this.displayScanResult({
             isOnline: true,
-            status: json.status || 'paid',
+            status: isAlready ? 'already_checked_in' : (json.status || 'paid'),
             memberName: json.member?.name || 'Member',
             plan: json.member?.plan || 'Active Pass',
             expiryDate: json.member?.expiry_date || '',
             dueAmount: Number(json.member?.due_amount || 0),
             qrToken: cleanToken,
-            visitorPhoto: visitorPhotoBase64
+            visitorPhoto: isAlready ? null : visitorPhotoBase64
           });
           return;
         }
@@ -794,6 +870,7 @@ class TabletKioskApp {
     }
 
     // 2. OFFLINE Attendance Scan (Local IndexedDB Verification)
+    this.markCheckedInToday(cleanToken, cachedMember);
     await this.handleOfflineScan(cleanToken, timestamp, visitorPhotoBase64);
   }
 
@@ -824,17 +901,15 @@ class TabletKioskApp {
       promptBox.style.background = color;
       promptBox.style.borderColor = '#fff';
     }
-    if (promptSpan) {
-      promptSpan.style.color = '#000';
-      promptSpan.style.fontWeight = '900';
-      promptSpan.innerText = `${label} (${memberName}) • STAY STILL FOR PHOTO (2...)`;
-    }
 
-    await new Promise((r) => setTimeout(r, 600));
-    if (promptSpan) {
-      promptSpan.innerText = `${label} (${memberName}) • STAY STILL FOR PHOTO (1...)`;
+    for (let s = 7; s >= 1; s--) {
+      if (promptSpan) {
+        promptSpan.style.color = '#000';
+        promptSpan.style.fontWeight = '900';
+        promptSpan.innerText = `${label} (${memberName}) • STAY STILL FOR PHOTO (${s}s...)`;
+      }
+      await new Promise((r) => setTimeout(r, 1000));
     }
-    await new Promise((r) => setTimeout(r, 600));
 
     const photo = this.captureCameraSnapshot();
 
@@ -935,7 +1010,14 @@ class TabletKioskApp {
       offlineTag.style.display = 'none';
     }
 
-    if (status === 'visitor') {
+    if (status === 'already_checked_in') {
+      this.resultOverlay.className = 'result-overlay active theme-visitor';
+      this.resultCard.classList.add('status-visitor');
+      banner.innerText = 'ALREADY CHECKED IN TODAY';
+      this.cooldownBar.style.background = '#00E5FF';
+      icon.innerHTML = `<svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="#00E5FF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>`;
+      this.audio.playGranted();
+    } else if (status === 'visitor') {
       this.resultOverlay.className = 'result-overlay active theme-visitor';
       this.resultCard.classList.add('status-visitor');
       banner.innerText = 'VISITOR PASS • PHOTO CAPTURED';

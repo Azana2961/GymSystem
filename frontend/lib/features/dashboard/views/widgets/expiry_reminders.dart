@@ -32,6 +32,12 @@ class ReminderItem {
     this.sentChannel = 'WhatsApp',
   });
 
+  bool get hasValidPhone {
+    if (phone.trim().isEmpty) return false;
+    final clean = phone.replaceAll(RegExp(r'\D'), '');
+    return clean.length >= 7 && clean != '0000000' && clean != '3000000000';
+  }
+
   bool get isSent => queueState == 'sent';
   bool get isQueued => queueState == 'queued';
   bool get isSending => queueState == 'sending';
@@ -78,15 +84,17 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
 
   bool _isToday(DateTime? dt) {
     if (dt == null) return false;
+    final local = dt.toLocal();
     final now = DateTime.now();
-    return dt.year == now.year && dt.month == now.month && dt.day == now.day;
+    return local.year == now.year && local.month == now.month && local.day == now.day;
   }
 
   DateTime? _parseTimestamp(dynamic raw) {
     if (raw == null) return null;
     final s = raw.toString().trim();
     if (s.isEmpty) return null;
-    return DateTime.tryParse(s.replaceFirst(' ', 'T'));
+    final normalized = s.contains('T') ? s : '${s.replaceFirst(' ', 'T')}Z';
+    return DateTime.tryParse(normalized)?.toLocal();
   }
 
   String _normalizePhone(String raw) {
@@ -111,6 +119,7 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
   void _initData({Map<String, ReminderItem>? preserveFrom}) {
     final members = _membersProvider.allMembers;
     final dueMembers = members.where((m) {
+      if (m.isVisitor || m.isDeactivated) return false;
       final days = m.expiryDate.difference(DateTime.now()).inDays;
       return m.isPaymentPending || m.isExpired || days <= 7;
     }).toList();
@@ -118,10 +127,11 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
     if (dueMembers.isNotEmpty) {
       _reminders = dueMembers.map((m) {
         final prev = preserveFrom?[m.id];
+        final cleanPhone = (m.phone ?? '').trim();
         return ReminderItem(
           id: m.id,
           name: m.name,
-          phone: m.phone ?? '+92 300 0000000',
+          phone: cleanPhone,
           plan: m.plan,
           expiryDate: m.expiryDate,
           queueState: prev?.queueState ?? 'idle',
@@ -151,7 +161,7 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
   }
 
   List<ReminderItem> get _pendingList =>
-      _reminders.where((r) => r.queueState != 'sent').toList();
+      _reminders.where((r) => r.queueState != 'sent' && r.queueState != 'cooldown').toList();
 
   List<ReminderItem> get _sentList {
     final list = _reminders.where((r) => r.queueState == 'sent' && _isToday(r.sentAt)).toList();
@@ -199,7 +209,62 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
       Future.delayed(const Duration(seconds: 3), () => messenger?.hideCurrentSnackBar());
       return;
     }
-    final idleItems = _reminders.where((r) => r.queueState == 'idle').toList();
+
+    // 1. Check if WhatsApp is connected
+    final waStatus = await ApiService.instance.getRealWhatsAppStatus();
+    if (waStatus == null || waStatus['isConnected'] != true) {
+      messenger?.clearSnackBars();
+      messenger?.showSnackBar(
+        const SnackBar(
+          backgroundColor: AppColors.error,
+          behavior: SnackBarBehavior.floating,
+          content: Row(
+            children: [
+              Icon(Icons.wifi_off_rounded, color: Colors.white, size: 20),
+              SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'First connect the WhatsApp',
+                  style: TextStyle(fontWeight: FontWeight.bold, color: Colors.white),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      Future.delayed(const Duration(seconds: 4), () => messenger?.hideCurrentSnackBar());
+      return;
+    }
+
+    // 2. Check daily limit
+    final status = await ApiService.instance.getWhatsAppStatus();
+    final sentToday = status?['sentTodayCount'] as int? ?? 0;
+    final limit = (status?['settings']?['daily_limit'] as num?)?.toInt() ?? 150;
+    if (sentToday >= limit) {
+      messenger?.clearSnackBars();
+      messenger?.showSnackBar(
+        const SnackBar(
+          backgroundColor: AppColors.error,
+          behavior: SnackBarBehavior.floating,
+          content: Row(
+            children: [
+              Icon(Icons.timer_off_rounded, color: Colors.white, size: 20),
+              SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Today message limit reached so try tomorrow',
+                  style: TextStyle(fontWeight: FontWeight.bold, color: Colors.white),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      Future.delayed(const Duration(seconds: 4), () => messenger?.hideCurrentSnackBar());
+      return;
+    }
+
+    final idleItems = _reminders.where((r) => r.queueState == 'idle' && r.hasValidPhone).toList();
     if (idleItems.isEmpty) {
       messenger?.clearSnackBars();
       if (_hasActiveQueue) {
@@ -214,7 +279,7 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
         messenger?.showSnackBar(
           const SnackBar(
             duration: Duration(seconds: 3),
-            content: Text('No pending reminders to dispatch.'),
+            content: Text('No pending reminders with a valid phone number to dispatch.'),
             backgroundColor: AppColors.surfaceLight,
           ),
         );
@@ -224,30 +289,86 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
     }
 
     final now = DateTime.now();
+    int enqueuedCount = 0;
+    String? haltedError;
+
     setState(() {
-      _totalBatchQueued = idleItems.length;
+      _totalBatchQueued = 0;
       _batchSentCount = 0;
-      for (int i = 0; i < idleItems.length; i++) {
-        idleItems[i].queueState = i == 0 ? 'sending' : 'queued';
-        idleItems[i].queuedAt = now;
-      }
     });
 
     // Enqueue each reminder with the user's customized template from Settings
     for (final item in idleItems) {
       final msg = _buildMessageForItem(item);
-      await ApiService.instance.sendWhatsAppMessage(
+      final ok = await ApiService.instance.sendWhatsAppMessage(
         memberId: item.id,
         phone: item.phone,
         text: msg,
         type: 'expiry_alert',
       );
+
+      if (ok) {
+        enqueuedCount++;
+        if (mounted) {
+          setState(() {
+            _totalBatchQueued = enqueuedCount;
+            item.queueState = enqueuedCount == 1 ? 'sending' : 'queued';
+            item.queuedAt = now;
+          });
+        }
+      } else {
+        final err = ApiService.instance.lastWhatsAppError ?? 'Failed to send message';
+        final code = ApiService.instance.lastWhatsAppErrorCode;
+
+        if (mounted) {
+          setState(() {
+            item.queueState = 'idle';
+          });
+        }
+
+        if (code == 'WHATSAPP_DISCONNECTED' || err.toLowerCase().contains('connect')) {
+          haltedError = 'First connect the WhatsApp';
+          break;
+        } else if (code == 'DAILY_LIMIT_REACHED' || err.toLowerCase().contains('limit')) {
+          haltedError = 'Today message limit reached so try tomorrow';
+          break;
+        } else if (code == 'NETWORK_ERROR') {
+          haltedError = 'Network error. Please check internet connection.';
+          break;
+        }
+      }
     }
 
-    _startLiveQueuePolling();
+    if (enqueuedCount > 0) {
+      _startLiveQueuePolling();
+    }
 
     if (!mounted) return;
     messenger?.clearSnackBars();
+    if (haltedError != null) {
+      messenger?.showSnackBar(
+        SnackBar(
+          backgroundColor: AppColors.error,
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 4),
+          content: Row(
+            children: [
+              const Icon(Icons.error_outline_rounded, color: Colors.white, size: 20),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  enqueuedCount > 0 ? '$haltedError ($enqueuedCount queued before stop)' : haltedError,
+                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      Future.delayed(const Duration(seconds: 4), () => messenger?.hideCurrentSnackBar());
+      return;
+    }
+
     messenger?.showSnackBar(
       SnackBar(
         backgroundColor: const Color(0xFF1B1B20),
@@ -267,7 +388,7 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
             const SizedBox(width: 12),
             Expanded(
               child: Text(
-                '⚡ ${idleItems.length} reminders added to Live Queue! Watch them move to Sent as each completes.',
+                '⚡ $enqueuedCount reminders added to Live Queue! Watch them move to Sent as each completes.',
                 style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
               ),
             ),
@@ -279,8 +400,22 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
   }
 
   Future<void> _sendSingle(ReminderItem item) async {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+
+    if (!item.hasValidPhone) {
+      messenger?.clearSnackBars();
+      messenger?.showSnackBar(
+        const SnackBar(
+          duration: Duration(seconds: 3),
+          content: Text('Member does not have a valid phone number. Cannot send WhatsApp reminder.'),
+          backgroundColor: AppColors.warning,
+        ),
+      );
+      Future.delayed(const Duration(seconds: 3), () => messenger?.hideCurrentSnackBar());
+      return;
+    }
+
     if (!AppSettings.instance.sendExpiryAlert) {
-      final messenger = ScaffoldMessenger.maybeOf(context);
       messenger?.clearSnackBars();
       messenger?.showSnackBar(
         const SnackBar(
@@ -293,6 +428,38 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
       return;
     }
     if (item.queueState != 'idle') return;
+
+    // Check WhatsApp connection
+    final waStatus = await ApiService.instance.getRealWhatsAppStatus();
+    if (waStatus == null || waStatus['isConnected'] != true) {
+      messenger?.clearSnackBars();
+      messenger?.showSnackBar(
+        const SnackBar(
+          backgroundColor: AppColors.error,
+          behavior: SnackBarBehavior.floating,
+          content: Text('First connect the WhatsApp'),
+        ),
+      );
+      Future.delayed(const Duration(seconds: 4), () => messenger?.hideCurrentSnackBar());
+      return;
+    }
+
+    // Check daily limit
+    final status = await ApiService.instance.getWhatsAppStatus();
+    final sentToday = status?['sentTodayCount'] as int? ?? 0;
+    final limit = (status?['settings']?['daily_limit'] as num?)?.toInt() ?? 150;
+    if (sentToday >= limit) {
+      messenger?.clearSnackBars();
+      messenger?.showSnackBar(
+        const SnackBar(
+          backgroundColor: AppColors.error,
+          behavior: SnackBarBehavior.floating,
+          content: Text('Today message limit reached so try tomorrow'),
+        ),
+      );
+      Future.delayed(const Duration(seconds: 4), () => messenger?.hideCurrentSnackBar());
+      return;
+    }
 
     final now = DateTime.now();
     final anySending = _reminders.any((r) => r.queueState == 'sending');
@@ -309,12 +476,27 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
     });
 
     final msg = _buildMessageForItem(item);
-    await ApiService.instance.sendWhatsAppMessage(
+    final ok = await ApiService.instance.sendWhatsAppMessage(
       memberId: item.id,
       phone: item.phone,
       text: msg,
       type: 'expiry_alert',
     );
+
+    if (!ok) {
+      final err = ApiService.instance.lastWhatsAppError ?? 'Failed to send message';
+      setState(() {
+        item.queueState = 'idle';
+      });
+      messenger?.clearSnackBars();
+      messenger?.showSnackBar(
+        SnackBar(
+          backgroundColor: AppColors.error,
+          behavior: SnackBarBehavior.floating,
+          content: Text(err),
+        ),
+      );
+    }
 
     _startLiveQueuePolling();
   }
@@ -361,27 +543,36 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
       for (final item in _reminders) {
         final itemPhoneNorm = _normalizePhone(item.phone);
 
-        // Check if message was sent today from any row
-        Map<String, dynamic>? matchedSentRow;
+        // Evaluate reminder history in this member's current expiry cycle (since expiryDate - 7 days)
+        final cycleStart = item.expiryDate.subtract(const Duration(days: 7));
+        final sentDatesInCycle = <DateTime>[];
+        Map<String, dynamic>? matchedSentTodayRow;
+
         for (final row in allRows) {
           final rowStatus = row['status']?.toString().toLowerCase();
           if (rowStatus != 'sent') continue;
+          final mType = (row['message_type'] ?? '').toString().toLowerCase();
+          if (mType == 'welcome' || mType == 'payment_receipt' || mType == 'pass_card') continue;
 
           final rowMemberId = row['member_id']?.toString();
           final rowPhone = _normalizePhone(row['recipient_phone']?.toString() ?? '');
 
           if ((rowMemberId != null && rowMemberId == item.id) ||
               (rowPhone.isNotEmpty && rowPhone == itemPhoneNorm)) {
-            final ts = _parseTimestamp(row['processed_at'] ?? row['created_at']);
-            if (_isToday(ts)) {
-              matchedSentRow = row;
-              break;
+            final ts = _parseTimestamp(row['processed_at'] ?? row['sent_at'] ?? row['created_at']);
+            if (ts != null) {
+              if (_isToday(ts) && matchedSentTodayRow == null) {
+                matchedSentTodayRow = row;
+              }
+              if (!ts.isBefore(cycleStart)) {
+                sentDatesInCycle.add(ts);
+              }
             }
           }
         }
 
-        if (matchedSentRow != null) {
-          final ts = _parseTimestamp(matchedSentRow['processed_at'] ?? matchedSentRow['created_at']) ?? DateTime.now();
+        if (matchedSentTodayRow != null) {
+          final ts = _parseTimestamp(matchedSentTodayRow['processed_at'] ?? matchedSentTodayRow['created_at']) ?? DateTime.now();
           if (item.queueState != 'sent' || item.sentAt != ts) {
             item.queueState = 'sent';
             item.sentAt = ts;
@@ -392,9 +583,76 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
           continue;
         }
 
-        // If item was already sent today, preserve it
+        // If item was marked sent today in local session, preserve it
         if (item.queueState == 'sent' && _isToday(item.sentAt)) {
           continue;
+        }
+
+        // Deduplicate sent timestamps by calendar day to count distinct reminder stages
+        sentDatesInCycle.sort((a, b) => a.compareTo(b));
+        final distinctDays = <DateTime>[];
+        final seenDayKeys = <String>{};
+        for (final dt in sentDatesInCycle) {
+          final key = '${dt.year}-${dt.month}-${dt.day}';
+          if (seenDayKeys.add(key)) {
+            distinctDays.add(DateTime(dt.year, dt.month, dt.day));
+          }
+        }
+
+        // Check if this member is in a cooldown window between scheduled reminders:
+        // Stage 1: Initial reminder (0 sent)
+        // Stage 2: 3 days after 1st reminder (1 sent, daysSinceLast >= 3)
+        // Stage 3: After 1 month (30 days expired) (2 sent, daysExpired >= 30 && daysSinceLast >= 3)
+        // Stage 4: 3 days after 1-month reminder (3 sent, daysSinceLast >= 3)
+        // After 4 reminders (or 60 days expired): auto-deactivated / completed
+        final now = DateTime.now();
+        final todayStart = DateTime(now.year, now.month, now.day);
+        final expStart = DateTime(item.expiryDate.year, item.expiryDate.month, item.expiryDate.day);
+        final daysExpired = todayStart.difference(expStart).inDays;
+
+        if (daysExpired >= 60) {
+          if (item.queueState != 'cooldown') {
+            item.queueState = 'cooldown';
+            changed = true;
+          }
+          continue;
+        }
+
+        if (distinctDays.isNotEmpty) {
+          final stageCount = distinctDays.length;
+          final lastSentDay = distinctDays.last;
+          final daysSinceLastSent = todayStart.difference(lastSentDay).inDays;
+
+          bool eligibleNow = false;
+          if (stageCount == 1) {
+            eligibleNow = daysSinceLastSent >= 3;
+          } else if (stageCount == 2) {
+            eligibleNow = daysExpired >= 30 && daysSinceLastSent >= 3;
+          } else if (stageCount == 3) {
+            eligibleNow = daysSinceLastSent >= 3;
+          } else {
+            eligibleNow = false;
+          }
+
+          if (!eligibleNow) {
+            if (item.queueState != 'cooldown') {
+              item.queueState = 'cooldown';
+              item.sentAt = null;
+              item.activeDelaySec = null;
+              changed = true;
+            }
+            continue;
+          } else if (item.queueState == 'cooldown' || item.queueState == 'sent') {
+            item.queueState = 'idle';
+            item.sentAt = null;
+            item.activeDelaySec = null;
+            changed = true;
+          }
+        } else if (item.queueState == 'sent' || item.queueState == 'cooldown') {
+          item.queueState = 'idle';
+          item.sentAt = null;
+          item.activeDelaySec = null;
+          changed = true;
         }
 
         // Check recentQueue for pending/queued state
@@ -471,6 +729,54 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
         }
       }
 
+      // Detect mid-process halt: WhatsApp disconnected, daily limit reached, or queue cleared/idle on server
+      final waEngineStatus = statusData?['status']?.toString().toLowerCase() ?? 'idle';
+      final isWaConnected = statusData?['realWhatsApp']?['isConnected'] == true;
+      final pendingCountServer = (statusData?['pendingCount'] as num?)?.toInt() ?? 0;
+      final sentTodayServer = (statusData?['sentTodayCount'] as num?)?.toInt() ?? 0;
+      final dailyLimitServer = (statusData?['settings']?['daily_limit'] as num?)?.toInt() ?? 150;
+      final isPausedServer = statusData?['isPaused'] == true;
+      final isHaltedMidBatch = !isWaConnected ||
+          waEngineStatus == 'disconnected' ||
+          sentTodayServer >= dailyLimitServer ||
+          (isPausedServer && pendingCountServer == 0) ||
+          (currentTask == null && pendingCountServer == 0);
+
+      if (isHaltedMidBatch && _hasActiveQueue) {
+        final bool hadActiveBefore = _hasActiveQueue;
+        for (final item in _reminders) {
+          if (item.queueState == 'queued' || item.queueState == 'sending') {
+            item.queueState = 'idle';
+            item.activeDelaySec = null;
+            changed = true;
+          }
+        }
+        if (hadActiveBefore && mounted) {
+          final messenger = ScaffoldMessenger.maybeOf(context);
+          if (!isWaConnected || waEngineStatus == 'disconnected') {
+            messenger?.clearSnackBars();
+            messenger?.showSnackBar(
+              const SnackBar(
+                backgroundColor: AppColors.error,
+                behavior: SnackBarBehavior.floating,
+                duration: Duration(seconds: 4),
+                content: Text('WhatsApp disconnected — sending stopped. First connect the WhatsApp.'),
+              ),
+            );
+          } else if (sentTodayServer >= dailyLimitServer) {
+            messenger?.clearSnackBars();
+            messenger?.showSnackBar(
+              const SnackBar(
+                backgroundColor: AppColors.error,
+                behavior: SnackBarBehavior.floating,
+                duration: Duration(seconds: 4),
+                content: Text('Today message limit reached so try tomorrow'),
+              ),
+            );
+          }
+        }
+      }
+
       // Ensure at least the first queued item shows 'sending' if worker is busy
       if (!_reminders.any((r) => r.queueState == 'sending')) {
         final firstQueued = _reminders.where((r) => r.queueState == 'queued').firstOrNull;
@@ -485,19 +791,14 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
         setState(() {});
       }
     } catch (_) {
-      // Offline fallback simulation progression if backend is unreachable
-      final sendingItem = _currentlySendingItem;
-      if (sendingItem != null &&
-          sendingItem.queuedAt != null &&
-          DateTime.now().difference(sendingItem.queuedAt!).inSeconds >= 6) {
+      // Never fake-mark messages as sent if the backend or internet is unreachable!
+      if (_hasActiveQueue && mounted) {
         setState(() {
-          sendingItem.queueState = 'sent';
-          sendingItem.sentAt = DateTime.now();
-          _batchSentCount++;
-          final nextQueued = _reminders.where((r) => r.queueState == 'queued').firstOrNull;
-          if (nextQueued != null) {
-            nextQueued.queueState = 'sending';
-            nextQueued.queuedAt = DateTime.now();
+          for (final item in _reminders) {
+            if (item.queueState == 'queued' || item.queueState == 'sending') {
+              item.queueState = 'idle';
+              item.activeDelaySec = null;
+            }
           }
         });
       }
@@ -904,11 +1205,11 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
                                               const SizedBox(width: 4),
                                               Flexible(
                                                 child: Text(
-                                                  '${item.phone} • ${item.plan}',
+                                                  '${item.hasValidPhone ? item.phone : 'No Phone'} • ${item.plan}',
                                                   style: TextStyle(
                                                     color: item.isSending
                                                         ? AppColors.primary
-                                                        : AppColors.textMuted,
+                                                        : (item.hasValidPhone ? AppColors.textMuted : AppColors.textSecondary),
                                                     fontWeight: item.isSending
                                                         ? FontWeight.w700
                                                         : FontWeight.normal,
@@ -976,6 +1277,29 @@ class _ExpiryRemindersWidgetState extends State<ExpiryRemindersWidget> {
                                                 fontSize: 11,
                                                 fontWeight: FontWeight.bold,
                                                 color: AppColors.warning,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      )
+                                    else if (!item.hasValidPhone)
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                                        decoration: BoxDecoration(
+                                          color: AppColors.surfaceLight,
+                                          borderRadius: BorderRadius.circular(8),
+                                          border: Border.all(color: AppColors.border),
+                                        ),
+                                        child: const Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(Icons.phone_disabled_rounded, size: 12, color: AppColors.textMuted),
+                                            SizedBox(width: 4),
+                                            Text(
+                                              'No Phone',
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                color: AppColors.textMuted,
                                               ),
                                             ),
                                           ],

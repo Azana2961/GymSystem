@@ -1,11 +1,9 @@
 import 'package:flutter/material.dart';
-import 'package:gym_system/core/constants/app_settings.dart';
 import 'package:gym_system/core/theme/app_theme.dart';
-import 'package:gym_system/core/widgets/main_layout.dart';
+import 'package:gym_system/core/widgets/app_startup_gate.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  AppSettings.instance.loadFromServer();
   runApp(const GymSystemApp());
 }
 
@@ -15,6 +13,7 @@ class GymSystemApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: appNavigatorKey,
       title: 'Lá Fitness',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.darkTheme,
@@ -25,7 +24,7 @@ class GymSystemApp extends StatelessWidget {
           child: child ?? const SizedBox.shrink(),
         );
       },
-      home: const MainLayout(),
+      home: const AppStartupGate(),
     );
   }
 }

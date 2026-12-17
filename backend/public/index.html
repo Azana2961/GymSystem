@@ -751,7 +751,7 @@
       </p>
       <div class="form-group">
         <label>Recipient Phone Number (International format e.g. +92 300 1234567)</label>
-        <input class="form-input" type="text" id="test-phone-input" value="+92 300 8472910" />
+        <input class="form-input" type="text" id="test-phone-input" placeholder="+92 300 1234567" value="" />
       </div>
       <div class="form-group">
         <label>Dispatch Mode</label>
@@ -1151,6 +1151,10 @@
       try {
         const res = await fetch('/api/whatsapp/send-expiry-alerts', { method: 'POST' });
         const json = await res.json();
+        if (!res.ok || !json.success) {
+          alert('⚠️ ' + (json.message || json.error || 'Could not send reminders'));
+          return;
+        }
         alert(`✓ ${json.count} personalized expiry reminders added to Anti-Ban Queue!\nWatch the live queue and countdown timer.`);
         loadWaQueue();
         loadStats();
@@ -1342,8 +1346,11 @@
             body: JSON.stringify({ phone })
           });
           const data = await res.json();
-          if (data.success) {
+          if (res.ok && data.success) {
             loadWaQueue();
+            alert('✓ Test message added to WhatsApp queue!');
+          } else {
+            alert('⚠️ ' + (data.message || data.error || 'Failed to enqueue test message'));
           }
         }
       } catch (e) {

@@ -27,23 +27,28 @@ class _KioskScreenState extends State<KioskScreen> with SingleTickerProviderStat
 
   bool _isProcessingScan = false;
   bool _isCapturingPhoto = false;
-  int _photoCountdown = 2;
-  String? _activeScanStatus; // 'paid', 'visitor', 'due', 'expired'
+  int _photoCountdown = 7;
+  String? _activeScanStatus; // 'paid', 'visitor', 'due', 'expired', 'already_checked_in'
   String? _activeScanName;
   ScanResultInfo? _activeResult;
   Timer? _cooldownTimer;
+  String? _lastScannedQr;
+  DateTime? _lastScanTime;
 
   // Status Color Palette:
-  // Regular (Active): Green | Visitor: Blue | Due (Udhaar): Orange | Expired: Red | Connected: OG Yellow
+  // Regular (Active): Green | Visitor: Blue | Due (Udhaar): Orange | Expired: Red | Connected: OG Yellow | Already: Cyan
   static const Color _bgDark = Color(0xFF07090C);
   static const Color _regularGreen = Color(0xFF00E676);
   static const Color _visitorBlue = Color(0xFF00B0FF);
   static const Color _dueOrange = Color(0xFFFF9100);
   static const Color _expiredRed = Color(0xFFFF1744);
   static const Color _ogYellow = Color(0xFFFFB703);
+  static const Color _alreadyCyan = Color(0xFF00E5FF);
 
   Color _colorForStatus(String? status) {
     switch (status) {
+      case 'already_checked_in':
+        return _alreadyCyan;
       case 'expired':
       case 'unrecognized':
         return _expiredRed;
@@ -59,6 +64,8 @@ class _KioskScreenState extends State<KioskScreen> with SingleTickerProviderStat
 
   String _labelForStatus(String? status) {
     switch (status) {
+      case 'already_checked_in':
+        return 'ALREADY CHECKED IN TODAY';
       case 'expired':
         return 'MEMBERSHIP EXPIRED';
       case 'due':
@@ -121,14 +128,26 @@ class _KioskScreenState extends State<KioskScreen> with SingleTickerProviderStat
     final clean = rawValue.trim();
     if (clean.isEmpty) return;
 
+    final now = DateTime.now();
+    if (_lastScannedQr == clean && _lastScanTime != null) {
+      final elapsed = now.difference(_lastScanTime!).inSeconds;
+      if (elapsed < 12) {
+        // Debounce: prevent continuous repeated scans of the same QR if held in front of the camera
+        return;
+      }
+    }
+    _lastScannedQr = clean;
+    _lastScanTime = now;
+
     final previewStatus = _sync.previewMemberStatus(clean);
     final cachedMember = _sync.findMember(clean);
-    final needsPhoto =
-        previewStatus == 'visitor' || previewStatus == 'due' || previewStatus == 'expired';
+    final isAlreadyChecked = previewStatus == 'already_checked_in' || _sync.isCheckedInToday(clean);
+    final needsPhoto = !isAlreadyChecked &&
+        (previewStatus == 'visitor' || previewStatus == 'due' || previewStatus == 'expired');
 
     setState(() {
       _isProcessingScan = true;
-      _activeScanStatus = previewStatus;
+      _activeScanStatus = isAlreadyChecked ? 'already_checked_in' : previewStatus;
       _activeScanName = cachedMember?.name ??
           (previewStatus == 'visitor' ? 'Visitor Pass' : clean);
     });
@@ -136,20 +155,20 @@ class _KioskScreenState extends State<KioskScreen> with SingleTickerProviderStat
     Uint8List? verificationPhotoBytes;
 
     // For Due (Orange), Visitor (Blue), and Expired (Red):
-    // Show status screen & wait 5 seconds with countdown before taking verification photo!
+    // Show status screen & wait 7 seconds with countdown before taking verification photo!
     if (needsPhoto) {
       setState(() {
         _isCapturingPhoto = true;
-        _photoCountdown = 5;
+        _photoCountdown = 7;
       });
-      for (int i = 5; i >= 1; i--) {
+      for (int i = 7; i >= 1; i--) {
         if (!mounted) return;
         setState(() => _photoCountdown = i);
         await Future.delayed(const Duration(seconds: 1));
       }
       if (!mounted) return;
 
-      // Capture live frame after 5 seconds wait
+      // Capture live frame after 7 seconds wait
       verificationPhotoBytes = await _captureCameraFallback() ?? capturedImage;
       if (mounted) {
         setState(() => _isCapturingPhoto = false);
@@ -165,7 +184,7 @@ class _KioskScreenState extends State<KioskScreen> with SingleTickerProviderStat
       });
 
       _cooldownTimer?.cancel();
-      _cooldownTimer = Timer(const Duration(milliseconds: 3000), () {
+      _cooldownTimer = Timer(const Duration(milliseconds: 3500), () {
         if (mounted) {
           setState(() {
             _activeResult = null;
@@ -1461,12 +1480,16 @@ class _KioskScreenState extends State<KioskScreen> with SingleTickerProviderStat
 
   Widget _buildResultModal(ScanResultInfo res) {
     // Status Colors:
-    // Regular -> Green | Visitor -> Blue | Due -> Orange | Expired -> Red
+    // Regular -> Green | Visitor -> Blue | Due -> Orange | Expired -> Red | Already -> Cyan
     Color themeColor = _regularGreen;
     String bannerText = 'REGULAR MEMBER • ACCESS GRANTED';
     IconData icon = Icons.check_circle_rounded;
 
-    if (res.isVisitor) {
+    if (res.isAlreadyCheckedIn) {
+      themeColor = _alreadyCyan;
+      bannerText = 'ALREADY CHECKED IN TODAY';
+      icon = Icons.verified_user_rounded;
+    } else if (res.isVisitor) {
       themeColor = _visitorBlue;
       bannerText = 'VISITOR PASS • PHOTO CAPTURED';
       icon = Icons.camera_alt_rounded;
@@ -1599,6 +1622,26 @@ class _KioskScreenState extends State<KioskScreen> with SingleTickerProviderStat
                         textAlign: TextAlign.center,
                         style: const TextStyle(color: Colors.white70, fontSize: 13),
                       ),
+                      if (res.isAlreadyCheckedIn) ...[
+                        const SizedBox(height: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                          decoration: BoxDecoration(
+                            color: _alreadyCyan.withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: _alreadyCyan.withValues(alpha: 0.45)),
+                          ),
+                          child: const Text(
+                            'Daily attendance already marked! Have a great workout.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: _alreadyCyan,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                        ),
+                      ],
                       if (res.dueAmount > 0) ...[
                         const SizedBox(height: 8),
                         Container(

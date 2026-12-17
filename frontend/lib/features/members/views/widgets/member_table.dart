@@ -116,13 +116,15 @@ class MemberTable extends StatelessWidget {
                                             : (!member.isActive ? AppColors.error : AppColors.success)));
                             final String statusLabel = member.isVisitor
                                 ? 'Visitor'
-                                : (isExpired
-                                      ? 'Expired'
-                                      : (hasUdhaar
-                                            ? (member.dueAmount > 0
-                                                  ? 'Due (Rs. ${AppSettings.formatAmount(member.dueAmount)})'
-                                                  : 'Due')
-                                            : (!member.isActive ? 'Inactive' : 'Active')));
+                                : (member.isDeactivated
+                                      ? 'Deactivated'
+                                      : (isExpired
+                                            ? 'Expired'
+                                            : (hasUdhaar
+                                                  ? (member.dueAmount > 0
+                                                        ? 'Due (Rs. ${AppSettings.formatAmount(member.dueAmount)})'
+                                                        : 'Due')
+                                                  : (!member.isActive ? 'Inactive' : 'Active'))));
 
                             return DataRow(
                               selected: isSelected,

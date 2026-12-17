@@ -113,7 +113,7 @@ class _MembersHeaderState extends State<MembersHeader> {
               child: TextField(
                 onChanged: widget.provider.setSearchQuery,
                 decoration: InputDecoration(
-                  hintText: 'Search by name, ID, or plan...',
+                  hintText: 'Search by name, ID, phone, or plan...',
                   prefixIcon: const Icon(Icons.search, color: AppColors.textSecondary),
                   filled: true,
                   fillColor: AppColors.surface,

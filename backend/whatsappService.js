@@ -25,6 +25,114 @@ const { QR_DIR } = require('./qrService');
  * ✓ Multi-Mode Dispatch: Supports Real WhatsApp, Local Gateway, Webhook, Cloud API, or Safe Simulation
  */
 
+const DEFAULT_PLANS = [
+  {
+    id: 'monthly_standard',
+    name: 'Monthly Standard (Without Treadmill)',
+    price: 3000,
+    durationDays: 30,
+    description: 'Per Month fee without treadmill access',
+  },
+  {
+    id: 'monthly_electric',
+    name: 'Monthly Electric (With Treadmill)',
+    price: 4500,
+    durationDays: 30,
+    description: 'Per Month fee with treadmill & cardio access',
+  },
+  {
+    id: 'standard_zumba',
+    name: 'Standard + Zumba Class',
+    price: 5500,
+    durationDays: 30,
+    description: 'Standard gym access (no treadmill) + Zumba classes',
+  },
+  {
+    id: 'electric_zumba',
+    name: 'Electric + Zumba Class',
+    price: 7000,
+    durationDays: 30,
+    description: 'Gym access with treadmill + Zumba classes',
+  },
+  {
+    id: 'standard_gt',
+    name: 'Standard + General Training',
+    price: 9000,
+    durationDays: 30,
+    description: 'Standard gym access (no treadmill) + General trainer coaching',
+  },
+  {
+    id: 'electric_gt',
+    name: 'Electric + General Training',
+    price: 10500,
+    durationDays: 30,
+    description: 'Gym access with treadmill + General trainer coaching',
+  },
+  {
+    id: 'standard_pt',
+    name: 'Standard + Personal Training',
+    price: 15000,
+    durationDays: 30,
+    description: 'Standard gym access (no treadmill) + Dedicated 1-on-1 Personal Trainer',
+  },
+  {
+    id: 'electric_pt',
+    name: 'Electric + Personal Training',
+    price: 16500,
+    durationDays: 30,
+    description: 'Gym access with treadmill + Dedicated 1-on-1 Personal Trainer',
+  },
+  {
+    id: 'standard_zumba_gt',
+    name: 'Standard + Zumba + General Training',
+    price: 11500,
+    durationDays: 30,
+    description: 'Standard gym access + Zumba classes + General training coaching',
+  },
+  {
+    id: 'electric_zumba_gt',
+    name: 'Electric + Zumba + General Training',
+    price: 13000,
+    durationDays: 30,
+    description: 'Gym access with treadmill + Zumba classes + General training coaching',
+  },
+  {
+    id: 'standard_zumba_pt',
+    name: 'Standard + Zumba + Personal Training',
+    price: 17500,
+    durationDays: 30,
+    description: 'Standard gym access + Zumba classes + 1-on-1 Personal Training',
+  },
+  {
+    id: 'electric_zumba_pt',
+    name: 'Electric + Zumba + Personal Training',
+    price: 19500,
+    durationDays: 30,
+    description: 'Gym access with treadmill + Zumba classes + 1-on-1 Personal Training',
+  },
+  {
+    id: 'zumba_only',
+    name: 'Zumba Class Only',
+    price: 2500,
+    durationDays: 30,
+    description: 'Monthly Zumba classes only',
+  },
+  {
+    id: 'gt_only',
+    name: 'General Training Only',
+    price: 6000,
+    durationDays: 30,
+    description: 'Monthly General Training coaching only',
+  },
+  {
+    id: 'pt_only',
+    name: 'Personal Training Only',
+    price: 12000,
+    durationDays: 30,
+    description: 'Monthly 1-on-1 Dedicated Personal Training only',
+  },
+];
+
 class WhatsAppService {
   constructor() {
     this.broadcastFn = null;
@@ -62,7 +170,7 @@ class WhatsAppService {
       daily_limit: '150',
       is_paused: 'false',
       provider_mode: 'real_whatsapp', // 'real_whatsapp' | 'simulation' | 'gateway'
-      allow_simulation_fallback: 'true',
+      allow_simulation_fallback: 'false',
       gateway_url: '',
       gateway_api_key: '',
       gym_name: 'Lá Fitness',
@@ -87,6 +195,11 @@ class WhatsAppService {
         'Amount Paid: *Rs. {amount}* ({method})\n' +
         'Valid Until: *{expiry_date}*\n' +
         'Thank you for training with us! 🔥',
+      enable_joining_fee: 'true',
+      joining_fee_amount: '2000',
+      app_password: 'admin123',
+      plans_json: JSON.stringify(DEFAULT_PLANS),
+      payment_methods_json: JSON.stringify(['Cash', 'Credit Card', 'Debit Card', 'Bank Transfer', 'JazzCash', 'Easypaisa']),
     };
 
     const current = db.getAllSettings();
@@ -95,14 +208,48 @@ class WhatsAppService {
         db.setSetting(k, v);
       }
     }
-    // Always upgrade legacy 'simulation' mode to 'real_whatsapp'
+    // Always upgrade legacy 'simulation' mode to 'real_whatsapp' and disable silent simulation fallback
     if (current.provider_mode === 'simulation' || realWhatsAppManager.hasStoredSession()) {
       db.setSetting('provider_mode', 'real_whatsapp');
+    }
+    if (current.allow_simulation_fallback !== 'false') {
+      db.setSetting('allow_simulation_fallback', 'false');
     }
     if (!current.gym_name || current.gym_name === 'Titan Gym') {
       db.setSetting('gym_name', 'Lá Fitness');
     }
+    // Upgrade legacy joining fee if at old default (5000)
+    if (!current.joining_fee_amount || current.joining_fee_amount === '5000') {
+      db.setSetting('joining_fee_amount', '2000');
+    }
+    // Upgrade legacy plans if not set or containing old dummy tiers
+    const storedPlans = current.plans_json;
+    if (!storedPlans || storedPlans.includes('Basic Plan')) {
+      db.setSetting('plans_json', JSON.stringify(DEFAULT_PLANS));
+    }
     this.isPaused = db.getSetting('is_paused', 'false') === 'true';
+    this.checkDailyRollover();
+  }
+
+  /**
+   * Refreshes the daily safety limit when midnight / new calendar day begins.
+   */
+  checkDailyRollover() {
+    try {
+      const todayStr = new Date().toLocaleDateString('en-CA'); // 'YYYY-MM-DD'
+      const lastActiveDate = db.getSetting('last_active_date', '');
+      if (lastActiveDate !== todayStr) {
+        db.setSetting('last_active_date', todayStr);
+        if (db.getSetting('paused_due_to_limit', 'false') === 'true') {
+          db.setSetting('paused_due_to_limit', 'false');
+          this.isPaused = false;
+          db.setSetting('is_paused', 'false');
+          console.log(`[WhatsApp] New day (${todayStr}) started. Daily message counter refreshed to 0 and queue unpaused.`);
+        }
+      }
+    } catch (err) {
+      console.warn('[WhatsApp] checkDailyRollover error:', err.message);
+    }
   }
 
   getSettings() {
@@ -128,7 +275,10 @@ class WhatsAppService {
       enable_expiry_alerts: db.getSetting('enable_expiry_alerts', 'true'),
       enable_payment_receipts: db.getSetting('enable_payment_receipts', 'true'),
       enable_joining_fee: db.getSetting('enable_joining_fee', 'true'),
-      joining_fee_amount: db.getSetting('joining_fee_amount', '5000'),
+      joining_fee_amount: db.getSetting('joining_fee_amount', '2000'),
+      app_password: db.getSetting('app_password', 'admin123'),
+      plans_json: db.getSetting('plans_json', JSON.stringify(DEFAULT_PLANS)),
+      payment_methods_json: db.getSetting('payment_methods_json', JSON.stringify(['Cash', 'JazzCash', 'Easypaisa'])),
     };
   }
 
@@ -232,9 +382,30 @@ class WhatsAppService {
     image_path = null,
     image_base64 = null,
   }) {
+    this.checkDailyRollover();
+
     const formattedPhone = this.formatPhone(recipient_phone);
-    if (!formattedPhone) {
-      throw new Error('Valid recipient phone number is required');
+    if (!formattedPhone || formattedPhone.length < 7 || formattedPhone === '923000000000') {
+      const err = new Error('Member does not have a valid phone number');
+      err.code = 'NO_PHONE';
+      throw err;
+    }
+
+    // Check if WhatsApp is connected
+    const realStatus = realWhatsAppManager.getStatus();
+    if (!realStatus.isConnected) {
+      const err = new Error('First connect the WhatsApp');
+      err.code = 'WHATSAPP_DISCONNECTED';
+      throw err;
+    }
+
+    // Check daily safety cap
+    const settings = this.getSettings();
+    const sentToday = db.getWaSentTodayCount();
+    if (sentToday >= settings.daily_limit) {
+      const err = new Error('Today message limit reached so try tomorrow');
+      err.code = 'DAILY_LIMIT_REACHED';
+      throw err;
     }
 
     let resolvedImagePath = image_path;
@@ -376,13 +547,20 @@ class WhatsAppService {
 
     try {
       while (!this.isPaused) {
-        // 1. Check daily safety cap
+        // 1. Check daily safety cap & rollover
+        this.checkDailyRollover();
         const settings = this.getSettings();
         const sentToday = db.getWaSentTodayCount();
         if (sentToday >= settings.daily_limit) {
-          console.warn(`[WhatsApp] Daily safety ceiling reached (${sentToday}/${settings.daily_limit}). Auto-pausing.`);
+          console.warn(`[WhatsApp] Daily safety ceiling reached (${sentToday}/${settings.daily_limit}). Auto-pausing for today.`);
+          db.setSetting('paused_due_to_limit', 'true');
           this.pause();
-          this.broadcast('whatsapp:daily_limit_reached', { sentToday, limit: settings.daily_limit });
+          db.clearPendingWaQueue();
+          this.broadcast('whatsapp:daily_limit_reached', {
+            sentToday,
+            limit: settings.daily_limit,
+            message: 'Today message limit reached so try tomorrow',
+          });
           break;
         }
 
@@ -467,6 +645,28 @@ class WhatsAppService {
           sendSuccess = false;
           sendError = err.message || 'Dispatch failed';
           console.error(`[WhatsApp] Failed to send to +${nextMsg.recipient_phone}:`, sendError);
+
+          const isNetOrDisconnect =
+            sendError.includes('First connect the WhatsApp') ||
+            sendError.includes('NOT connected') ||
+            sendError.includes('reconnecting') ||
+            sendError.includes('ENOTFOUND') ||
+            sendError.includes('ECONNRESET') ||
+            sendError.includes('ETIMEDOUT') ||
+            sendError.includes('EHOSTUNREACH') ||
+            sendError.includes('socket closed') ||
+            sendError.includes('Network') ||
+            sendError.includes('disconnected');
+
+          if (isNetOrDisconnect) {
+            console.warn('[WhatsApp] Network or WhatsApp disconnected during dispatch. Halting queue.');
+            this.status = 'disconnected';
+            this.broadcast('whatsapp:disconnected', {
+              message: 'First connect the WhatsApp',
+              error: sendError,
+            });
+            break;
+          }
         }
 
         // 6. Update SQLite Queue and Logs
@@ -540,20 +740,7 @@ class WhatsAppService {
         return await realWhatsAppManager.sendRealMessage(phone, text, { imagePath });
       }
 
-      if (!hasSession && settings.allow_simulation_fallback) {
-        console.warn(`[WhatsApp] Real WhatsApp Web is not linked yet. Simulating delivery for +${phone} with random anti-ban delay (Scan QR in Web Console to link real phone).`);
-        await new Promise((r) => setTimeout(r, 600));
-        return {
-          status: 'simulated_fallback',
-          phone,
-          note: 'Simulated fallback because WhatsApp QR is not yet scanned.',
-          timestamp: new Date().toISOString(),
-        };
-      }
-
-      throw new Error(
-        'Real WhatsApp is temporarily reconnecting or not linked. Will retry once connected.'
-      );
+      throw new Error('First connect the WhatsApp');
     }
 
     if (mode === 'gateway' && settings.gateway_url) {
@@ -664,9 +851,26 @@ class WhatsAppService {
    * Trigger Expiry Reminders for Due / Overdue Members
    */
   sendExpiryAlerts(daysThreshold = 4) {
+    this.checkDailyRollover();
+
+    const realStatus = realWhatsAppManager.getStatus();
+    if (!realStatus.isConnected) {
+      const err = new Error('First connect the WhatsApp');
+      err.code = 'WHATSAPP_DISCONNECTED';
+      throw err;
+    }
+
+    const settings = this.getSettings();
+    const sentToday = db.getWaSentTodayCount();
+    if (sentToday >= settings.daily_limit) {
+      const err = new Error('Today message limit reached so try tomorrow');
+      err.code = 'DAILY_LIMIT_REACHED';
+      throw err;
+    }
+
+    db.autoDeactivateExpiredMembers();
     const dueMembers = db.getDueOrExpiredMembers();
     const queuedList = [];
-    const settings = this.getSettings();
 
     const templateDue =
       (settings.template_due && settings.template_due.trim()) ||
@@ -685,6 +889,11 @@ class WhatsAppService {
 
     for (const member of dueMembers) {
       if (!member.phone) continue;
+      const cleanPhone = this.formatPhone(member.phone);
+      if (!cleanPhone || cleanPhone.length < 7 || cleanPhone === '923000000000') {
+        continue;
+      }
+      if (!db.isMemberEligibleForReminder(member)) continue;
 
       const isExpired = new Date(member.expiry_date) < new Date();
       const template = isExpired ? templateExpired : templateDue;
@@ -752,6 +961,23 @@ class WhatsAppService {
    * Broadcast Custom Announcement with Spintax & Dynamic Placeholders
    */
   sendBroadcast({ target = 'all', templateText }) {
+    this.checkDailyRollover();
+
+    const realStatus = realWhatsAppManager.getStatus();
+    if (!realStatus.isConnected) {
+      const err = new Error('First connect the WhatsApp');
+      err.code = 'WHATSAPP_DISCONNECTED';
+      throw err;
+    }
+
+    const settings = this.getSettings();
+    const sentToday = db.getWaSentTodayCount();
+    if (sentToday >= settings.daily_limit) {
+      const err = new Error('Today message limit reached so try tomorrow');
+      err.code = 'DAILY_LIMIT_REACHED';
+      throw err;
+    }
+
     let members = db.getAllMembers();
     if (target === 'due') {
       members = members.filter((m) => m.status === 'due');

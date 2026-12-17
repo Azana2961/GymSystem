@@ -67,6 +67,9 @@ class MemberModel {
 
   bool get isExpired => expiryDate.isBefore(DateTime.now());
 
+  bool get isDeactivated =>
+      !isVisitor && DateTime.now().difference(expiryDate).inDays >= 60;
+
   bool get hasUdhaar => dueAmount > 0 || isPaymentPending;
 
   bool get isVisitor =>

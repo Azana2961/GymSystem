@@ -1,7 +1,8 @@
 const Database = require('better-sqlite3');
 const path = require('path');
+const { DB_PATH } = require('./dataPaths');
 
-const DB_PATH = path.join(__dirname, 'gym_backend.db');
+// Database lives in %APPDATA%\LaFitnessGym (see dataPaths.js) so uninstall/reinstall never deletes it
 const db = new Database(DB_PATH);
 
 // Enable WAL mode for high performance concurrent reads and writes
@@ -78,10 +79,35 @@ db.exec(`
     total_scans     INTEGER DEFAULT 0
   );
 
+  CREATE TABLE IF NOT EXISTS expenses (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    title          TEXT NOT NULL,
+    category       TEXT DEFAULT 'General',
+    amount         REAL NOT NULL DEFAULT 0,
+    payment_method TEXT DEFAULT 'Cash',
+    notes          TEXT,
+    expense_date   TEXT NOT NULL,
+    created_at     TEXT DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS payments (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    member_id      TEXT,
+    member_name    TEXT,
+    amount         REAL NOT NULL DEFAULT 0,
+    payment_type   TEXT DEFAULT 'Registration', -- 'Registration', 'Renewal', 'Due Clearance'
+    payment_method TEXT DEFAULT 'Cash',
+    notes          TEXT,
+    payment_date   TEXT NOT NULL,
+    created_at     TEXT DEFAULT CURRENT_TIMESTAMP
+  );
+
   CREATE INDEX IF NOT EXISTS idx_members_qr ON members(qr_token);
   CREATE INDEX IF NOT EXISTS idx_attendance_scanned_at ON attendance(scanned_at DESC);
   CREATE INDEX IF NOT EXISTS idx_wa_queue_status ON whatsapp_queue(status, id ASC);
   CREATE INDEX IF NOT EXISTS idx_wa_logs_created ON whatsapp_logs(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date DESC);
+  CREATE INDEX IF NOT EXISTS idx_payments_date ON payments(payment_date DESC);
 `);
 
 try {
@@ -244,16 +270,130 @@ const stmts = {
     SELECT * FROM tablet_devices ORDER BY last_seen DESC
   `),
 
-  // Due / Expired / Expiring soon queries
+  // Due / Expired / Expiring soon queries (excludes deactivated members)
   getDueOrExpiredMembers: db.prepare(`
     SELECT * FROM members 
-    WHERE status IN ('due', 'expired') 
-       OR date(expiry_date) <= date('now', '+3 days', 'localtime')
+    WHERE status != 'deactivated'
+      AND (status IN ('due', 'expired') 
+           OR date(expiry_date) <= date('now', '+7 days', 'localtime'))
     ORDER BY expiry_date ASC
+  `),
+
+  // Daily Expenses / Ledger
+  insertExpense: db.prepare(`
+    INSERT INTO expenses (title, category, amount, payment_method, notes, expense_date, created_at)
+    VALUES (@title, @category, @amount, @payment_method, @notes, @expense_date, @created_at)
+  `),
+  updateExpense: db.prepare(`
+    UPDATE expenses
+    SET title = @title, category = @category, amount = @amount,
+        payment_method = @payment_method, notes = @notes, expense_date = @expense_date
+    WHERE id = @id
+  `),
+  deleteExpense: db.prepare(`DELETE FROM expenses WHERE id = ?`),
+  getExpenseById: db.prepare(`SELECT * FROM expenses WHERE id = ?`),
+  getAllExpenses: db.prepare(`SELECT * FROM expenses ORDER BY expense_date DESC, id DESC`),
+  getExpensesByDateRange: db.prepare(`
+    SELECT * FROM expenses
+    WHERE date(expense_date) >= date(?) AND date(expense_date) <= date(?)
+    ORDER BY expense_date DESC, id DESC
+  `),
+
+  // Revenue & Ledger Payments
+  insertPayment: db.prepare(`
+    INSERT INTO payments (member_id, member_name, amount, payment_type, payment_method, notes, payment_date, created_at)
+    VALUES (@member_id, @member_name, @amount, @payment_type, @payment_method, @notes, @payment_date, @created_at)
+  `),
+  getPaymentsByDateRange: db.prepare(`
+    SELECT * FROM payments
+    WHERE date(payment_date) >= date(?) AND date(payment_date) <= date(?)
+    ORDER BY payment_date DESC, id DESC
   `),
 };
 
-// Batch attendance insertion transaction
+function seedDefaultSettingsIfEmpty() {
+  try {
+    const row = db.prepare('SELECT COUNT(*) as count FROM whatsapp_settings').get();
+    if (!row || row.count === 0) {
+      const DEFAULT_PLANS = [
+        { id: 'monthly_standard', name: 'Monthly Standard (Without Treadmill)', price: 3000, durationDays: 30, description: 'Per Month fee without treadmill access' },
+        { id: 'monthly_electric', name: 'Monthly Electric (With Treadmill)', price: 4500, durationDays: 30, description: 'Per Month fee with treadmill & cardio access' },
+        { id: 'standard_zumba', name: 'Standard + Zumba Class', price: 5500, durationDays: 30, description: 'Standard gym access (no treadmill) + Zumba classes' },
+        { id: 'electric_zumba', name: 'Electric + Zumba Class', price: 7000, durationDays: 30, description: 'Gym access with treadmill + Zumba classes' },
+        { id: 'standard_gt', name: 'Standard + General Training', price: 9000, durationDays: 30, description: 'Standard gym access (no treadmill) + General trainer coaching' },
+        { id: 'electric_gt', name: 'Electric + General Training', price: 10500, durationDays: 30, description: 'Gym access with treadmill + General trainer coaching' },
+        { id: 'standard_pt', name: 'Standard + Personal Training', price: 15000, durationDays: 30, description: 'Standard gym access (no treadmill) + Dedicated 1-on-1 Personal Trainer' },
+        { id: 'electric_pt', name: 'Electric + Personal Training', price: 16500, durationDays: 30, description: 'Gym access with treadmill + Dedicated 1-on-1 Personal Trainer' },
+        { id: 'standard_zumba_gt', name: 'Standard + Zumba + General Training', price: 11500, durationDays: 30, description: 'Standard gym access + Zumba classes + General training coaching' },
+        { id: 'electric_zumba_gt', name: 'Electric + Zumba + General Training', price: 13000, durationDays: 30, description: 'Gym access with treadmill + Zumba classes + General training coaching' },
+        { id: 'standard_zumba_pt', name: 'Standard + Zumba + Personal Training', price: 17500, durationDays: 30, description: 'Standard gym access + Zumba classes + 1-on-1 Personal Training' },
+        { id: 'electric_zumba_pt', name: 'Electric + Zumba + Personal Training', price: 19500, durationDays: 30, description: 'Gym access with treadmill + Zumba classes + 1-on-1 Personal Training' },
+        { id: 'zumba_only', name: 'Zumba Class Only', price: 2500, durationDays: 30, description: 'Monthly Zumba classes only' },
+        { id: 'gt_only', name: 'General Training Only', price: 6000, durationDays: 30, description: 'Monthly General Training coaching only' },
+        { id: 'pt_only', name: 'Personal Training Only', price: 12000, durationDays: 30, description: 'Monthly 1-on-1 Dedicated Personal Training only' },
+      ];
+      const PAYMENT_METHODS = ['Cash', 'Credit Card', 'Debit Card', 'Bank Transfer', 'JazzCash', 'Easypaisa'];
+      const defaults = {
+        gym_name: 'Lá Fitness',
+        app_password: 'admin123',
+        enable_joining_fee: 'true',
+        joining_fee_amount: '2000',
+        plans_json: JSON.stringify(DEFAULT_PLANS),
+        payment_methods_json: JSON.stringify(PAYMENT_METHODS),
+        enable_welcome_msg: 'true',
+        enable_expiry_alerts: 'true',
+        enable_payment_receipts: 'true',
+        min_delay_sec: '5',
+        max_delay_sec: '14',
+        burst_batch_size: '5',
+        cooldown_sec: '30',
+        daily_limit: '150',
+        is_paused: 'false',
+        provider_mode: 'real_whatsapp',
+        allow_simulation_fallback: 'false',
+        template_welcome: '{Salam|Hello|Welcome} {name}! 👋\\nThank you for joining *{gym_name}*! Your *{plan}* membership pass is active and valid until *{expiry_date}*.\\nYour Member ID is *{id}*.\\nScan the attached Digital Membership Pass QR code at the front desk kiosk for entry! 💪',
+        template_due: '{Salam|Hello|Dear} {name}! ⚠️\\nFriendly reminder from *{gym_name}*.\\nYour *{plan}* membership is due for renewal on *{expiry_date}*.\\nKindly visit reception to renew and keep your gym access uninterrupted. Stay strong! 🏋️',
+        template_expired: '{Salam|Hello|Dear} {name}!\\nYour *{plan}* membership at *{gym_name}* has *expired* as of *{expiry_date}*.\\nVisit reception today to reactivate your membership pass. We hope to see you back on the gym floor soon! 💪',
+        template_receipt: '{Salam|Hello} {name}! 🧾\\nPayment confirmed at *{gym_name}*.\\nPlan: *{plan}*\\nAmount Paid: *Rs. {amount}* ({method})\\nValid Until: *{expiry_date}*\\nThank you for training with us! 🔥',
+      };
+      for (const [k, v] of Object.entries(defaults)) {
+        stmts.setSetting.run(k, String(v));
+      }
+    } else {
+      const existingPass = stmts.getSetting.get('app_password');
+      if (!existingPass || !existingPass.value) {
+        stmts.setSetting.run('app_password', 'admin123');
+      }
+    }
+  } catch (_) {}
+}
+seedDefaultSettingsIfEmpty();
+
+function getTodayScanForMember(memberId, qrToken, targetDateStr = null) {
+  const target = targetDateStr ? String(targetDateStr).trim() : toLocalDateStr(new Date());
+  const rows = stmts.getMemberAttendance.all(memberId || '', qrToken || memberId || '');
+  for (const r of rows) {
+    if (parseRecordLocalDateStr(r.scanned_at) === target) {
+      return r;
+    }
+  }
+  return null;
+}
+
+function getCheckedInTokensForDate(targetDateStr = null) {
+  const target = targetDateStr ? String(targetDateStr).trim() : toLocalDateStr(new Date());
+  const rows = stmts.getRecentAttendance.all(5000);
+  const tokens = new Set();
+  for (const r of rows) {
+    if (parseRecordLocalDateStr(r.scanned_at) === target) {
+      if (r.qr_token) tokens.add(String(r.qr_token).trim());
+      if (r.member_id) tokens.add(String(r.member_id).trim());
+    }
+  }
+  return Array.from(tokens);
+}
+
+// Batch attendance insertion transaction (enforces 1 check-in per member per day)
 const insertAttendanceBatchTx = db.transaction((scans) => {
   const results = [];
   for (const scan of scans) {
@@ -261,6 +401,9 @@ const insertAttendanceBatchTx = db.transaction((scans) => {
     let memberName = scan.member_name || 'Unknown Member';
     let memberId = null;
     let status = scan.status || 'paid';
+    const resolvedQr = member ? member.qr_token : scan.qr_token;
+    const scanTs = scan.scanned_at || new Date().toISOString();
+    const scanDateStr = parseRecordLocalDateStr(scanTs) || toLocalDateStr(new Date());
 
     if (member) {
       memberName = member.name;
@@ -272,31 +415,190 @@ const insertAttendanceBatchTx = db.transaction((scans) => {
       }
     }
 
+    // Skip if already checked in on this local calendar day
+    const existing = getTodayScanForMember(memberId || resolvedQr, resolvedQr, scanDateStr);
+    if (existing) {
+      continue;
+    }
+
     const res = stmts.insertAttendance.run({
       member_id: memberId,
-      qr_token: scan.qr_token,
+      qr_token: resolvedQr,
       member_name: memberName,
       status: status,
       visitor_photo: scan.visitor_photo || null,
-      scanned_at: scan.scanned_at || new Date().toISOString(),
+      scanned_at: scanTs,
     });
 
     results.push({
       id: Number(res.lastInsertRowid),
       member_id: memberId,
       member_name: memberName,
-      qr_token: scan.qr_token,
+      qr_token: resolvedQr,
       status: status,
       visitor_photo: scan.visitor_photo || null,
-      scanned_at: scan.scanned_at,
+      scanned_at: scanTs,
     });
   }
   return results;
 });
 
+function toLocalDateStr(d = new Date()) {
+  const yr = d.getFullYear();
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const da = String(d.getDate()).padStart(2, '0');
+  return `${yr}-${mo}-${da}`;
+}
+
+function parseRecordLocalDateStr(rawTs) {
+  if (!rawTs) return '';
+  const str = String(rawTs).trim();
+  const normalized = str.includes('T') ? str : str.replace(' ', 'T') + 'Z';
+  const parsed = new Date(normalized);
+  if (isNaN(parsed.getTime())) {
+    return str.split('T')[0].split(' ')[0];
+  }
+  return toLocalDateStr(parsed);
+}
+
+function getPreviousDateStr(dateStr) {
+  const parts = String(dateStr || toLocalDateStr()).split('-').map(Number);
+  if (parts.length === 3 && !parts.some(isNaN)) {
+    const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+    dt.setDate(dt.getDate() - 1);
+    return toLocalDateStr(dt);
+  }
+  const yd = new Date();
+  yd.setDate(yd.getDate() - 1);
+  return toLocalDateStr(yd);
+}
+
+function autoDeactivateExpiredMembers() {
+  const members = stmts.getAllMembers.all();
+  const now = new Date();
+  let deactivatedCount = 0;
+  for (const m of members) {
+    const isVis =
+      m.status === 'visitor' ||
+      String(m.qr_token || '').toUpperCase().startsWith('VIS-') ||
+      String(m.plan || '').toLowerCase().includes('visitor');
+    if (isVis) continue;
+    if (!m.expiry_date) continue;
+
+    const expParts = String(m.expiry_date).split('T')[0].split('-').map(Number);
+    if (expParts.length === 3 && !expParts.some(isNaN)) {
+      const expDate = new Date(expParts[0], expParts[1] - 1, expParts[2], 23, 59, 59, 999);
+      const daysExpired = Math.floor((now.getTime() - expDate.getTime()) / 86400000);
+      if (daysExpired >= 60 && m.status !== 'deactivated') {
+        stmts.updateMember.run({
+          ...m,
+          status: 'deactivated',
+          due_amount: Number(m.due_amount || 0),
+          paid_amount: Number(m.paid_amount || 0),
+        });
+        deactivatedCount++;
+      }
+    }
+  }
+  return deactivatedCount;
+}
+
+function isMemberEligibleForReminder(member) {
+  if (!member || member.status === 'deactivated' || member.status === 'visitor') {
+    return false;
+  }
+  const now = new Date();
+  let expDate = now;
+  if (member.expiry_date) {
+    const expParts = String(member.expiry_date).split('T')[0].split('-').map(Number);
+    if (expParts.length === 3 && !expParts.some(isNaN)) {
+      expDate = new Date(expParts[0], expParts[1] - 1, expParts[2], 0, 0, 0, 0);
+    }
+  }
+
+  const daysExpired = Math.floor((now.getTime() - expDate.getTime()) / 86400000);
+  if (daysExpired >= 60) {
+    return false; // 2+ months expired -> auto-deactivated
+  }
+
+  // Gather sent reminders for this member within their current expiry cycle (since expiryDate - 7 days)
+  const cycleStartMs = expDate.getTime() - 7 * 86400000;
+  const logs = stmts.getRecentWaLogs.all(500);
+  const queue = stmts.getWaQueueList.all(200);
+  const cleanMemberPhone = String(member.phone || '').replace(/[^0-9]/g, '').replace(/^03/, '923');
+
+  const sentTimestamps = [];
+  for (const row of [...logs, ...queue]) {
+    const st = String(row.status || '').toLowerCase();
+    if (st !== 'sent') continue;
+    const mType = String(row.message_type || '').toLowerCase();
+    if (mType === 'welcome' || mType === 'payment_receipt' || mType === 'pass_card') continue;
+
+    const rowPhone = String(row.recipient_phone || '').replace(/[^0-9]/g, '').replace(/^03/, '923');
+    const matchesMember =
+      (row.member_id && String(row.member_id) === String(member.id)) ||
+      (cleanMemberPhone && rowPhone === cleanMemberPhone);
+    if (!matchesMember) continue;
+
+    const rawTs = String(row.processed_at || row.sent_at || row.created_at || '').trim();
+    if (!rawTs) continue;
+    const normTs = rawTs.includes('T') ? rawTs : rawTs.replace(' ', 'T') + 'Z';
+    const dt = new Date(normTs);
+    if (!isNaN(dt.getTime()) && dt.getTime() >= cycleStartMs) {
+      sentTimestamps.push(dt.getTime());
+    }
+  }
+
+  // Deduplicate timestamps within the same calendar day (so 1 day = 1 reminder stage)
+  sentTimestamps.sort((a, b) => a - b);
+  const distinctDaysMs = [];
+  const seenDateKeys = new Set();
+  for (const ms of sentTimestamps) {
+    const dk = toLocalDateStr(new Date(ms));
+    if (!seenDateKeys.has(dk)) {
+      seenDateKeys.add(dk);
+      distinctDaysMs.push(ms);
+    }
+  }
+
+  const stageCount = distinctDaysMs.length;
+  if (stageCount === 0) {
+    return true; // Stage 1: Initial reminder
+  }
+
+  const lastSentMs = distinctDaysMs[distinctDaysMs.length - 1];
+  const lastSentDate = new Date(lastSentMs);
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const lastSentDayStart = new Date(lastSentDate.getFullYear(), lastSentDate.getMonth(), lastSentDate.getDate());
+  const daysSinceLastSent = Math.floor((todayStart.getTime() - lastSentDayStart.getTime()) / 86400000);
+
+  if (stageCount === 1) {
+    // Stage 2: 3 days after 1st reminder
+    return daysSinceLastSent >= 3;
+  }
+  if (stageCount === 2) {
+    // Stage 3: After 1 month (30 days) of being expired
+    return daysExpired >= 30 && daysSinceLastSent >= 3;
+  }
+  if (stageCount === 3) {
+    // Stage 4: 3 days after the 1-month reminder
+    return daysSinceLastSent >= 3;
+  }
+
+  // 4 reminders already sent -> wait until 60 days for auto-deactivation
+  return false;
+}
+
 module.exports = {
   db,
-  getAllMembers: () => stmts.getAllMembers.all(),
+  toLocalDateStr,
+  parseRecordLocalDateStr,
+  autoDeactivateExpiredMembers,
+  isMemberEligibleForReminder,
+  getAllMembers: () => {
+    autoDeactivateExpiredMembers();
+    return stmts.getAllMembers.all();
+  },
   getMemberByToken: (token) => stmts.getMemberByToken.get(token, token),
   getMemberById: (id) => stmts.getMemberById.get(id),
   countMembers: () => stmts.countMembers.get().count,
@@ -305,11 +607,126 @@ module.exports = {
   deleteMember: (id) => stmts.deleteMember.run(id),
   insertAttendance: (record) => stmts.insertAttendance.run({ visitor_photo: null, ...record }),
   insertAttendanceBatch: (scans) => insertAttendanceBatchTx(scans),
-  getRecentAttendance: (limit = 50) => stmts.getRecentAttendance.all(limit),
-  getTodayCheckinsCount: () => stmts.getTodayCheckinsCount.get().count,
-  getYesterdayCheckinsCount: () => stmts.getYesterdayCheckinsCount.get().count,
+  getRecentAttendance: (limit = 50, dateStr = null) => {
+    if (dateStr) {
+      const target = String(dateStr).trim();
+      const rows = stmts.getRecentAttendance.all(5000);
+      return rows.filter((r) => parseRecordLocalDateStr(r.scanned_at) === target).slice(0, limit);
+    }
+    return stmts.getRecentAttendance.all(limit);
+  },
+  getTodayCheckinsCount: (dateStr = null) => {
+    const target = dateStr ? String(dateStr).trim() : toLocalDateStr(new Date());
+    const rows = stmts.getRecentAttendance.all(5000);
+    let count = 0;
+    for (const r of rows) {
+      if (parseRecordLocalDateStr(r.scanned_at) === target) count++;
+    }
+    return count;
+  },
+  getYesterdayCheckinsCount: (dateStr = null) => {
+    const target = dateStr ? getPreviousDateStr(dateStr) : getPreviousDateStr(toLocalDateStr(new Date()));
+    const rows = stmts.getRecentAttendance.all(5000);
+    let count = 0;
+    for (const r of rows) {
+      if (parseRecordLocalDateStr(r.scanned_at) === target) count++;
+    }
+    return count;
+  },
   getDueOrExpiredMembers: () => stmts.getDueOrExpiredMembers.all(),
   getMemberAttendance: (id, qrToken) => stmts.getMemberAttendance.all(id, qrToken || id),
+  getTodayScanForMember,
+  getCheckedInTokensForDate,
+
+  // Daily Expenses / Ledger helpers
+  insertExpense: (exp) =>
+    stmts.insertExpense.run({
+      category: 'General',
+      payment_method: 'Cash',
+      notes: '',
+      expense_date: toLocalDateStr(new Date()),
+      created_at: new Date().toISOString(),
+      ...exp,
+    }),
+  updateExpense: (exp) => stmts.updateExpense.run(exp),
+  deleteExpense: (id) => stmts.deleteExpense.run(id),
+  getExpenseById: (id) => stmts.getExpenseById.get(id),
+  getAllExpenses: () => stmts.getAllExpenses.all(),
+  getExpensesByDateRange: (startDate, endDate) =>
+    stmts.getExpensesByDateRange.all(String(startDate).trim(), String(endDate).trim()),
+
+  // Revenue Payments & Ledger Reporting
+  insertPayment: (pay) =>
+    stmts.insertPayment.run({
+      member_id: null,
+      member_name: 'Member',
+      amount: 0,
+      payment_type: 'Fee',
+      payment_method: 'Cash',
+      notes: '',
+      payment_date: toLocalDateStr(new Date()),
+      created_at: new Date().toISOString(),
+      ...pay,
+    }),
+  getPaymentsByDateRange: (startDate, endDate) => {
+    const s = startDate ? String(startDate).trim() : '2000-01-01';
+    const e = endDate ? String(endDate).trim() : '2099-12-31';
+    return stmts.getPaymentsByDateRange.all(s, e);
+  },
+  getLedgerReport: (startDate, endDate) => {
+    const today = toLocalDateStr(new Date());
+    const s = startDate ? String(startDate).trim() : today;
+    const e = endDate ? String(endDate).trim() : today;
+
+    const expenses = stmts.getExpensesByDateRange.all(s, e);
+    const payments = stmts.getPaymentsByDateRange.all(s, e);
+
+    const todayExpensesList = stmts.getExpensesByDateRange.all(today, today);
+    const todayPaymentsList = stmts.getPaymentsByDateRange.all(today, today);
+
+    const totalExpenses = expenses.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+    const totalRevenue = payments.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+    const netBalance = totalRevenue - totalExpenses;
+
+    const todayExpenses = todayExpensesList.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+    const todayRevenue = todayPaymentsList.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+    const todayNetBalance = todayRevenue - todayExpenses;
+
+    const categoryTotals = {};
+    for (const exp of expenses) {
+      const cat = exp.category || 'General';
+      categoryTotals[cat] = (categoryTotals[cat] || 0) + (Number(exp.amount) || 0);
+    }
+
+    const revenueByMethod = {};
+    for (const p of payments) {
+      const method = (p.payment_method || 'Cash').trim();
+      revenueByMethod[method] = (revenueByMethod[method] || 0) + (Number(p.amount) || 0);
+    }
+
+    const expensesByMethod = {};
+    for (const exp of expenses) {
+      const method = (exp.payment_method || 'Cash').trim();
+      expensesByMethod[method] = (expensesByMethod[method] || 0) + (Number(exp.amount) || 0);
+    }
+
+    return {
+      startDate: s,
+      endDate: e,
+      today,
+      totalExpenses,
+      totalRevenue,
+      netBalance,
+      todayExpenses,
+      todayRevenue,
+      todayNetBalance,
+      expenses,
+      payments,
+      categoryTotals,
+      revenueByMethod,
+      expensesByMethod,
+    };
+  },
 
   // WhatsApp helpers
   enqueueWaMessage: (msg) => stmts.enqueueWaMessage.run({ image_path: null, ...msg }),
